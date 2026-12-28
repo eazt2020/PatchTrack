@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VERSION = "3.0.7"
+DEFAULT_VERSION = "3.1.0"
 DEFAULT_INSTALL_DIR = Path("/opt/patchtrack")
 DEFAULT_CONFIG_DIR = Path("/etc/patchtrack")
 DEFAULT_DATA_DIR = Path("/var/lib/patchtrack")
@@ -480,6 +480,18 @@ def target_path_checks(cfg: "Config") -> List[Check]:
         ("virtualenv directory", cfg.venv_dir),
     ):
         exists, empty = directory_state(path)
+        if cfg.rpm_mode and label == "application directory":
+            checks.append(Check(
+                label, exists and path.is_dir(),
+                str(path) if exists and path.is_dir()
+                else f"{path} is missing; install the PatchTrack RPM first",
+                remediation="Install the patchtrack RPM and rerun patchtrack-setup.",
+            ))
+            continue
+        if cfg.rpm_mode and label == "virtualenv directory":
+            # RPM %post creates it; setup reuses it and refreshes packages.
+            checks.append(Check(label, True, str(path)))
+            continue
         if exists and not empty:
             detail = f"{path} exists and is not empty"
             remediation = (
@@ -765,7 +777,9 @@ def collect_preflight(cfg: "Config") -> List[Check]:
                 ),
             ))
         checks.extend(local_rpm_checks(cfg))
-        if cfg.rpm_dir is None:
+        if cfg.rpm_dir is None and not cfg.rpm_mode:
+            # An RPM install satisfied its dependencies through dnf already;
+            # patchtrack-setup must not query repositories again.
             checks.append(dnf_repository_check(cfg))
     else:
         for label, url in (
@@ -965,6 +979,7 @@ class Config:
     offline: bool = False
     wheelhouse: Optional[Path] = None
     rpm_dir: Optional[Path] = None
+    rpm_mode: bool = False
     allow_permissive: bool = False
     allow_unsupported_os: bool = False
     min_disk_gb: int = 10
@@ -1034,6 +1049,11 @@ def config_from_env(args: argparse.Namespace) -> Config:
     if rpm_dir:
         cfg.rpm_dir = clean_path(rpm_dir)
         cfg.offline = True
+    cfg.rpm_mode = bool(getattr(args, "rpm", False))
+    if cfg.rpm_mode:
+        cfg.offline = True
+        if cfg.wheelhouse is None:
+            cfg.wheelhouse = Path("/usr/share/patchtrack/wheels")
     cfg.admin_username = env("PATCHTRACK_INSTALL_ADMIN_USERNAME", cfg.admin_username)
     cfg.admin_display_name = env(
         "PATCHTRACK_INSTALL_ADMIN_DISPLAY_NAME", cfg.admin_display_name
@@ -1073,24 +1093,36 @@ def config_from_env(args: argparse.Namespace) -> Config:
 
 def prompt_config(cfg: Config) -> None:
     print()
-    print(colour("PatchTrack guided installation (native)", "1;1"))
+    print(colour(
+        "PatchTrack RPM provisioning" if cfg.rpm_mode
+        else "PatchTrack guided installation (native)", "1;1",
+    ))
     print("    Press Enter to accept a value shown in brackets.")
-    cfg.install_dir = clean_path(_ask(
-        "Application directory", str(cfg.install_dir), validate_install_path
-    ))
-    cfg.config_dir = clean_path(_ask(
-        "Configuration directory", str(cfg.config_dir),
-        lambda value: validate_install_path(value, "configuration directory"),
-    ))
-    cfg.data_dir = clean_path(_ask(
-        "Data directory (reports, backups, TLS)", str(cfg.data_dir),
-        lambda value: validate_install_path(value, "data directory"),
-    ))
-    cfg.venv_dir = clean_path(_ask(
-        "Virtualenv directory", str(cfg.venv_dir),
-        lambda value: validate_install_path(value, "virtualenv directory"),
-    ))
-    cfg.service_user = _ask("Service account", cfg.service_user, validate_service_user)
+    if cfg.rpm_mode:
+        info(f"Application directory : {cfg.install_dir} (RPM-managed)")
+        info(f"Configuration         : {cfg.config_dir}")
+        info(f"Data                  : {cfg.data_dir}")
+        info(f"Virtualenv            : {cfg.venv_dir}")
+        info(f"Service account       : {cfg.service_user} (RPM unit)")
+    else:
+        cfg.install_dir = clean_path(_ask(
+            "Application directory", str(cfg.install_dir), validate_install_path
+        ))
+        cfg.config_dir = clean_path(_ask(
+            "Configuration directory", str(cfg.config_dir),
+            lambda value: validate_install_path(value, "configuration directory"),
+        ))
+        cfg.data_dir = clean_path(_ask(
+            "Data directory (reports, backups, TLS)", str(cfg.data_dir),
+            lambda value: validate_install_path(value, "data directory"),
+        ))
+        cfg.venv_dir = clean_path(_ask(
+            "Virtualenv directory", str(cfg.venv_dir),
+            lambda value: validate_install_path(value, "virtualenv directory"),
+        ))
+        cfg.service_user = _ask(
+            "Service account", cfg.service_user, validate_service_user
+        )
     cfg.bind_address = _ask(
         "Address to publish the gateway on (0.0.0.0 = all interfaces)",
         cfg.bind_address, validate_bind,
@@ -1147,6 +1179,22 @@ def prompt_config(cfg: Config) -> None:
 
 def validate_config(cfg: Config) -> List[str]:
     problems: List[str] = []
+    if cfg.rpm_mode:
+        expected = {
+            "application directory": (cfg.install_dir, DEFAULT_INSTALL_DIR),
+            "configuration directory": (cfg.config_dir, DEFAULT_CONFIG_DIR),
+            "data directory": (cfg.data_dir, DEFAULT_DATA_DIR),
+            "virtualenv directory": (cfg.venv_dir, DEFAULT_VENV_DIR),
+        }
+        for label, (actual, expected_path) in expected.items():
+            if actual != expected_path:
+                problems.append(
+                    f"RPM mode uses fixed paths; {label} must be {expected_path}"
+                )
+        if cfg.service_user != DEFAULT_SERVICE_USER:
+            problems.append(
+                f"RPM mode uses the fixed service account {DEFAULT_SERVICE_USER}"
+            )
     for value, label in (
         (str(cfg.install_dir), "application directory"),
         (str(cfg.config_dir), "configuration directory"),
@@ -1312,6 +1360,24 @@ class SystemdUnit(RollbackAction):
         except FileNotFoundError:
             pass
         run_command(["systemctl", "daemon-reload"], check=False, capture=True)
+
+
+class StopPackageServices(RollbackAction):
+    """Stop and disable RPM-provided units without removing their files."""
+
+    description = "stopped and disabled the RPM-provided services"
+
+    def rollback(self) -> None:
+        units = [
+            "patchtrack.service",
+            "patchtrack.target",
+            *[f"patchtrack@{name}.service" for name in SERVICES],
+            "patchtrack-backup.service",
+            "patchtrack-migrate.service",
+        ]
+        for unit in units:
+            run_command(["systemctl", "disable", "--now", unit],
+                        check=False, capture=True)
 
 
 class DnfTransaction(RollbackAction):
@@ -1928,6 +1994,11 @@ class Installer:
     # -- packages and database
 
     def install_packages(self) -> None:
+        if self.cfg.rpm_mode:
+            step("Checking the RPM-installed dependencies")
+            self._verify_installed_tools()
+            info("distribution dependencies are provided by the patchtrack RPM")
+            return
         if self.cfg.rpm_dir is not None:
             self.install_local_packages()
             return
@@ -2177,18 +2248,27 @@ class Installer:
             os.chown(path, self.uid, self.gid)
 
     def install_files(self) -> None:
-        step("Installing the application files")
-        self.actions.append(RemoveTree(
-            self.cfg.install_dir, f"removed the application tree at {self.cfg.install_dir}"
-        ))
-        copy_application(self.cfg)
-        run_command(["chown", "-R", f"{self.cfg.service_user}:{self.cfg.service_user}",
-                     str(self.cfg.install_dir)])
-        info(f"application files installed in {self.cfg.install_dir}")
+        if self.cfg.rpm_mode:
+            if not self.cfg.install_dir.is_dir():
+                raise InstallerError(
+                    f"{self.cfg.install_dir} is missing; install the patchtrack RPM first"
+                )
+            step("Using the RPM-installed application files")
+            info(f"application files are owned by the RPM in {self.cfg.install_dir}")
+        else:
+            step("Installing the application files")
+            self.actions.append(RemoveTree(
+                self.cfg.install_dir, f"removed the application tree at {self.cfg.install_dir}"
+            ))
+            copy_application(self.cfg)
+            run_command(["chown", "-R", f"{self.cfg.service_user}:{self.cfg.service_user}",
+                         str(self.cfg.install_dir)])
+            info(f"application files installed in {self.cfg.install_dir}")
 
-        step("Creating the Python virtualenv")
-        self.actions.append(RemoveTree(self.cfg.venv_dir, "removed the virtualenv"))
-        create_venv(self.cfg)
+        step("Preparing the Python virtualenv")
+        if not self.cfg.venv_dir.exists():
+            self.actions.append(RemoveTree(self.cfg.venv_dir, "removed the virtualenv"))
+            create_venv(self.cfg)
         install_requirements(self.cfg)
         info("runtime dependencies installed")
 
@@ -2239,6 +2319,8 @@ class Installer:
                          "gateway": self.cfg.gateway_port},
             "gateway_url": self.cfg.public_url,
             "installation_mode": "offline" if self.cfg.offline else "online",
+            "package_managed": self.cfg.rpm_mode,
+            "package": "rpm" if self.cfg.rpm_mode else None,
             "offline_wheelhouse": str(self.cfg.wheelhouse) if self.cfg.wheelhouse else None,
             "offline_rpm_dir": str(self.cfg.rpm_dir) if self.cfg.rpm_dir else None,
             "database": {
@@ -2250,9 +2332,11 @@ class Installer:
                 "created_by_installer": self.created_database or self.created_role,
             },
             "systemd": {
-                "dir": str(SYSTEMD_DIR),
+                "dir": str(Path("/usr/lib/systemd/system") if self.cfg.rpm_mode
+                           else SYSTEMD_DIR),
                 "units": list(SYSTEMD_UNIT_NAMES),
                 "target": "patchtrack.target",
+                "package_managed": self.cfg.rpm_mode,
             },
             "admin_username": self.cfg.admin_username if self.cfg.create_admin else None,
             "sample_data": {
@@ -2293,6 +2377,11 @@ class Installer:
         )
 
     def install_systemd_units(self) -> None:
+        if self.cfg.rpm_mode:
+            step("Using the RPM-installed systemd units")
+            run_command(["systemctl", "daemon-reload"])
+            info("systemd units are provided by the RPM")
+            return
         step("Installing the systemd units")
         for name, content in render_units(self.cfg).items():
             path = SYSTEMD_DIR / name
@@ -2308,6 +2397,8 @@ class Installer:
 
     def enable_services(self) -> None:
         step("Enabling the PatchTrack services")
+        if self.cfg.rpm_mode:
+            self.actions.append(StopPackageServices())
         units = [
             "patchtrack-migrate.service",
             "patchtrack.target",
@@ -2590,7 +2681,8 @@ def summary(cfg: Config) -> None:
              else f"local {cfg.db_name} as role {cfg.db_role}"))
     print(f"    Gateway bind          : {cfg.bind_address}:{cfg.gateway_port}")
     print(f"    Proxy                 : {display_proxy(cfg.proxy_url)}")
-    print(f"    Installation mode     : {'offline' if cfg.offline else 'online'}")
+    print(f"    Installation mode     : "
+          + ("RPM package" if cfg.rpm_mode else "offline" if cfg.offline else "online"))
     if cfg.wheelhouse:
         print(f"    Wheelhouse            : {cfg.wheelhouse}")
     if cfg.rpm_dir:
@@ -2644,6 +2736,13 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "directory containing the offline bundle's RPMs (implies --offline); "
             "installs them with every dnf repository disabled. Omit it on a "
             "Satellite-connected host that has the required repositories"
+        ),
+    )
+    parser.add_argument(
+        "--rpm", action="store_true",
+        help=(
+            "package-installed mode used by patchtrack-setup: the application, "
+            "systemd units and wheelhouse are already installed by the RPM"
         ),
     )
     parser.add_argument(

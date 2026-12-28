@@ -26,7 +26,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-$(git -C "$ROOT" describe --tags --always)}"
+DEFAULT_VERSION="$(
+  sed -n 's/^DEFAULT_VERSION = "\(.*\)"$/\1/p' \
+    "$ROOT/scripts/patchtrack_install.py" | head -n 1
+)"
+VERSION="${1:-$DEFAULT_VERSION}"
 OUT="${2:-$ROOT/dist/patchtrack-offline-$VERSION}"
 PYTHON="${PATCHTRACK_BUNDLE_PYTHON:-python3.12}"
 REQUIREMENTS="$ROOT/deploy/requirements"

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Provision a PatchTrack RPM installation.
+#
+#   sudo patchtrack-setup
+#   sudo patchtrack-setup --check
+#   sudo PATCHTRACK_INSTALL_ADMIN_PASSWORD='...' patchtrack-setup --yes
+#
+# The RPM installs the application, systemd units and wheelhouse. This command
+# creates the local PostgreSQL database and role, the service account, the
+# virtualenv, the configuration and secrets, enables the services and verifies
+# the result. It is the same installer used by install.sh, in package mode.
+set -eu
+# python3.12 is an explicit RPM dependency; the installer is stdlib-only.
+exec /usr/bin/python3.12 /opt/patchtrack/scripts/patchtrack_install.py --rpm "$@"

@@ -12,6 +12,11 @@ installation time. The application itself still needs no inbound network access
 after installation; outbound access to AssetExplorer, Satellite, SCCM, Solaris
 or an SMTP relay is optional and configured separately.
 
+For a Satellite content view or an air-gapped local RPM repository, the
+[PatchTrack RPM](rpm-package.md) is the simplest path: it carries the
+application, systemd units and wheels itself. The tarball/wheelhouse procedure
+below remains available for hosts that cannot use an RPM repository.
+
 ## Why a wheelhouse is required
 
 Satellite supplies RPMs from RHEL content. The application's Python
@@ -35,7 +40,7 @@ the targets):
 
 ```bash
 sudo dnf install -y dnf-plugins-core python3.12 python3.12-pip
-scripts/build-offline-bundle.sh 3.0.7 /srv/patchtrack-offline-3.0.7
+scripts/build-offline-bundle.sh 3.1.0 /srv/patchtrack-offline-3.1.0
 ```
 
 The builder requires a **clean git tree** and runs
@@ -46,9 +51,9 @@ but it still archives `HEAD`.)
 The output is:
 
 ```
-/srv/patchtrack-offline-3.0.7/
-├── patchtrack-3.0.7.tar.gz
-├── patchtrack-3.0.7.tar.gz.sha256
+/srv/patchtrack-offline-3.1.0/
+├── patchtrack-3.1.0.tar.gz
+├── patchtrack-3.1.0.tar.gz.sha256
 ├── wheels/              every pinned wheel, downloaded with --require-hashes
 ├── rpms/                python3.12, python3.12-pip, postgresql-server,
 │                        postgresql, postgresql-contrib, tzdata,
@@ -60,7 +65,7 @@ The output is:
 Verify before transferring:
 
 ```bash
-cd /srv/patchtrack-offline-3.0.7
+cd /srv/patchtrack-offline-3.1.0
 sha256sum -c SHA256SUMS
 ```
 
@@ -71,7 +76,7 @@ are architecture-specific, so downloading wheels for another platform would
 produce an unusable mixed bundle.
 
 **Place the bundle on persistent storage on the target** (for example
-`/srv/patchtrack-offline-3.0.7`), not only on removable media. `install.sh`
+`/srv/patchtrack-offline-3.1.0`), not only on removable media. `install.sh`
 records the wheelhouse path in `install.json`, and `upgrade.sh` reuses it to
 rebuild the virtualenv; removing the media would make a later offline upgrade
 fail its preflight.
@@ -82,14 +87,14 @@ The host is registered to Satellite and `dnf` can install RHEL packages. Copy
 the bundle to the host, then:
 
 ```bash
-tar -xzf patchtrack-3.0.7.tar.gz
-cd patchtrack-3.0.7
+tar -xzf patchtrack-3.1.0.tar.gz
+cd patchtrack-3.1.0
 
 sudo ./install.sh --check \
-  --offline --wheelhouse /srv/patchtrack-offline-3.0.7/wheels
+  --offline --wheelhouse /srv/patchtrack-offline-3.1.0/wheels
 
 sudo ./install.sh \
-  --offline --wheelhouse /srv/patchtrack-offline-3.0.7/wheels
+  --offline --wheelhouse /srv/patchtrack-offline-3.1.0/wheels
 ```
 
 `--offline` skips the PyPI and general internet probes. RPM installation still
@@ -108,21 +113,21 @@ target's persistent storage (the paths below use `/srv`):
 
 ```bash
 sha256sum -c SHA256SUMS
-sudo mkdir -p /srv/patchtrack-offline-3.0.7
-sudo cp -a . /srv/patchtrack-offline-3.0.7/
-cd /srv/patchtrack-offline-3.0.7
-tar -xzf patchtrack-3.0.7.tar.gz
-cd patchtrack-3.0.7
+sudo mkdir -p /srv/patchtrack-offline-3.1.0
+sudo cp -a . /srv/patchtrack-offline-3.1.0/
+cd /srv/patchtrack-offline-3.1.0
+tar -xzf patchtrack-3.1.0.tar.gz
+cd patchtrack-3.1.0
 
 sudo ./install.sh --check \
   --offline \
-  --wheelhouse /srv/patchtrack-offline-3.0.7/wheels \
-  --rpm-dir /srv/patchtrack-offline-3.0.7/rpms
+  --wheelhouse /srv/patchtrack-offline-3.1.0/wheels \
+  --rpm-dir /srv/patchtrack-offline-3.1.0/rpms
 
 sudo ./install.sh \
   --offline \
-  --wheelhouse /srv/patchtrack-offline-3.0.7/wheels \
-  --rpm-dir /srv/patchtrack-offline-3.0.7/rpms
+  --wheelhouse /srv/patchtrack-offline-3.1.0/wheels \
+  --rpm-dir /srv/patchtrack-offline-3.1.0/rpms
 ```
 
 `--rpm-dir` installs the bundle's RPMs with **every dnf repository disabled**.
@@ -139,8 +144,8 @@ normally present from the base installation.
 
 ```bash
 sudo PATCHTRACK_INSTALL_OFFLINE=1 \
-  PATCHTRACK_INSTALL_WHEELHOUSE=/srv/patchtrack-offline-3.0.7/wheels \
-  PATCHTRACK_INSTALL_RPM_DIR=/srv/patchtrack-offline-3.0.7/rpms \
+  PATCHTRACK_INSTALL_WHEELHOUSE=/srv/patchtrack-offline-3.1.0/wheels \
+  PATCHTRACK_INSTALL_RPM_DIR=/srv/patchtrack-offline-3.1.0/rpms \
   PATCHTRACK_INSTALL_ADMIN_PASSWORD='a long password' \
   ./install.sh --yes
 ```

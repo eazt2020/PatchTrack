@@ -5,12 +5,18 @@ enforcing. Five small FastAPI services run under systemd around one local
 PostgreSQL cluster. There is no container runtime, no Compose project and no
 image to build.
 
-The guided installer is the recommended path. It checks the host and every
-dependency before changing anything, installs missing distribution packages,
-initialises PostgreSQL, creates the service account and database, installs the
-virtualenv, writes the systemd units, starts the services and verifies the
-result end to end. Every step is recorded and reversed, newest first, if the
-installation fails.
+Two installation paths produce the same native deployment:
+
+- **RPM** — recommended for Red Hat Satellite and air-gapped hosts. The RPM
+  carries the application, systemd units and pinned wheelhouse;
+  `patchtrack-setup` provisions the database, secrets and services. See
+  [rpm-package.md](rpm-package.md).
+- **Tarball installer** — the guided `install.sh` described below. It checks
+  the host and every dependency before changing anything, installs missing
+  distribution packages, initialises PostgreSQL, creates the service account
+  and database, installs the virtualenv, writes the systemd units, starts the
+  services and verifies the result end to end. Every step is recorded and
+  reversed, newest first, if the installation fails.
 
 ## Guided installation (recommended)
 
@@ -130,7 +136,7 @@ Build one bundle on a connected host:
 
 ```bash
 sudo dnf install -y dnf-plugins-core python3.12 python3.12-pip
-scripts/build-offline-bundle.sh 3.0.7 /srv/patchtrack-offline-3.0.7
+scripts/build-offline-bundle.sh 3.1.0 /srv/patchtrack-offline-3.1.0
 ```
 
 The bundle contains the release archive, every pinned Python wheel, and the
@@ -141,15 +147,15 @@ RPMs (`python3.12`, `python3.12-pip`, `postgresql-server`, `postgresql`,
 
 ```bash
 sudo ./install.sh --offline \
-  --wheelhouse /srv/patchtrack-offline-3.0.7/wheels
+  --wheelhouse /srv/patchtrack-offline-3.1.0/wheels
 ```
 
 **Fully air-gapped host** (no repositories contacted at all):
 
 ```bash
 sudo ./install.sh --offline \
-  --wheelhouse /srv/patchtrack-offline-3.0.7/wheels \
-  --rpm-dir /srv/patchtrack-offline-3.0.7/rpms
+  --wheelhouse /srv/patchtrack-offline-3.1.0/wheels \
+  --rpm-dir /srv/patchtrack-offline-3.1.0/rpms
 ```
 
 `--offline` skips the PyPI and internet probes. Without `--rpm-dir`, dnf uses
@@ -159,6 +165,10 @@ does not carry the application's Python dependencies, so the wheelhouse is
 required in both cases. See
 [offline-deployment.md](offline-deployment.md) for the full procedure,
 verification checklist and architecture notes.
+
+For a Satellite content view, the [RPM package](rpm-package.md) is usually
+simpler: it carries the wheels itself and installs with `dnf install
+patchtrack`, followed by `patchtrack-setup`.
 
 ## Manual installation
 

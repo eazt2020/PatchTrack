@@ -54,7 +54,7 @@ VERSION_RE = re.compile(r"[0-9][A-Za-z0-9._-]{0,31}")
 DISK_HEADROOM = 512 * 1024 ** 2
 READY_TIMEOUT = 300
 
-PUBLISHED_RELEASES = ("3.0.3", "3.0.7")
+PUBLISHED_RELEASES = ("3.0.3", "3.0.7", "3.1.0")
 WITHDRAWN_RELEASES = ("3.0.5",)
 APPLICATION_SERVICES = (
     "gateway", "identity", "inventory", "compliance", "reporting",
@@ -506,6 +506,15 @@ def collect_preflight(ctx: Context) -> Tuple[List[base.Check], RuntimeState]:
         remediation="Run the upgrade with sudo.",
     ))
     checks.append(base.Check("installation manifest", True, str(manifest.path)))
+    checks.append(base.Check(
+        "installation type", not manifest.package_managed,
+        "RPM-managed installation; upgrade it with 'dnf upgrade patchtrack'"
+        if manifest.package_managed else "installer-managed tree",
+        remediation=(
+            "The RPM package owns the application files, units and wheelhouse. "
+            "Use dnf to upgrade them; then patchtrack-setup is not needed."
+        ),
+    ))
 
     for label, path in (
         ("application directory", manifest.install_dir),

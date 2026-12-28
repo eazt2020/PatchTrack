@@ -71,6 +71,7 @@ class Manifest:
     database_name: str = ""
     database_role: str = ""
     database_created: bool = False
+    package_managed: bool = False
     units: Tuple[str, ...] = ()
     systemd_dir: Path = base.SYSTEMD_DIR
 
@@ -248,8 +249,12 @@ def load_manifest(path: Path) -> Manifest:
         ):
             raise UninstallError("systemd.units in install.json is not valid")
     systemd_dir = base.SYSTEMD_DIR
-    if isinstance(data.get("systemd"), dict) and data["systemd"].get("dir"):
-        systemd_dir = _absolute(data["systemd"]["dir"], "systemd.dir")
+    package_managed = data.get("package_managed") is True
+    if isinstance(data.get("systemd"), dict):
+        if data["systemd"].get("dir"):
+            systemd_dir = _absolute(data["systemd"]["dir"], "systemd.dir")
+        if data["systemd"].get("package_managed") is True:
+            package_managed = True
 
     database = data.get("database") if isinstance(data.get("database"), dict) else {}
     database_local = database.get("local") is True
@@ -291,6 +296,7 @@ def load_manifest(path: Path) -> Manifest:
         database_name=database_name,
         database_role=database_role,
         database_created=database_created,
+        package_managed=package_managed,
         units=tuple(units),
         systemd_dir=systemd_dir,
     )
@@ -911,6 +917,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if options.purge_sample_data:
         return purge_sample_data(manifest, options)
+
+    if manifest.package_managed:
+        base.error(
+            "This installation is managed by the patchtrack RPM. Remove the "
+            "package with 'dnf remove patchtrack'; the RPM stops the services "
+            "and removes the application and virtualenv. It deliberately "
+            "preserves /etc/patchtrack, /var/lib/patchtrack and the database; "
+            "remove those manually only after taking a backup."
+        )
+        return 1
 
     if not manifest.service_user:
         manifest.service_user = infer_service_user(manifest)

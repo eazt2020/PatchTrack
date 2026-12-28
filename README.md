@@ -60,7 +60,7 @@ reported and without the next sync undoing it.
   the result. `upgrade.sh` backs up the tree, configuration and database,
   replaces every file in the tree, rebuilds the virtualenv, applies
   migrations, verifies the services and restores everything automatically if
-  any step fails. It only upgrades from a published release (3.0.3 or 3.0.7);
+  any step fails. It only upgrades from a published release (3.0.3, 3.0.7 or 3.1.0);
   a host on the retracted 3.0.5 is refused and must be reinstalled on a
   published release with its data restored.
 - **Transport and secrets** — HTTPS from first start with a generated
@@ -90,7 +90,8 @@ reported and without the next sync undoing it.
 | `deploy/backup` | Data-archive worker (`patchtrack-backup.service`) |
 | `deploy/requirements` | Pinned runtime, lock and development requirements |
 | `deploy/systemd` | Native `patchtrack.target`, instance, migration and backup units |
-| `scripts` | HTTPS development launcher, demo data, manual job runner |
+| `packaging/rpm` | RPM spec and `patchtrack-setup` wrapper |
+| `scripts` | HTTPS development launcher, demo data, manual job runner, RPM/offline bundle builders |
 | `tests` | Unit tests, database integration tests, browser smoke test |
 | `docs` | Requirements, design, operations and user documentation |
 
@@ -206,7 +207,8 @@ capped list.
 
 Production deployment is native on RHEL 9 or Rocky 9 with SELinux enforcing:
 five systemd services around a local PostgreSQL cluster. There is no
-container runtime. The guided installer is the recommended path: it checks
+container runtime. Deploy with the RPM (recommended for Satellite) or the
+tarball installer. The guided installer is the recommended path: it checks
 the host and dependencies, installs PostgreSQL and Python with your approval,
 creates the database and service account, generates the secrets, starts and
 verifies the services, and rolls back its own changes on failure. See
@@ -215,6 +217,15 @@ verifies the services, and rolls back its own changes on failure. See
 
 ```bash
 sudo ./install.sh          # guided; sudo ./install.sh --check for preflight only
+```
+
+For a Satellite or air-gapped host, [build the RPM](docs/rpm-package.md) and
+install it with `dnf`:
+
+```bash
+scripts/build-rpm.sh 3.1.0
+sudo dnf install patchtrack-3.1.0-1.el9.x86_64.rpm
+sudo patchtrack-setup
 ```
 
 The equivalent manual procedure remains available:
@@ -263,7 +274,8 @@ sudo journalctl -u patchtrack-backup -f
 - [Reporting specification](docs/reporting.md)
 - [Security design](docs/security.md)
 - [Role model](docs/roles.md)
-- [Installation](docs/install.md) · [Configuration](docs/configuration.md) ·
+- [Installation](docs/install.md) · [RPM package](docs/rpm-package.md) ·
+  [Configuration](docs/configuration.md) ·
   [Offline deployment](docs/offline-deployment.md)
 - [Backup and restore](docs/backup-restore.md) ·
   [Upgrade and rollback](docs/upgrade-rollback.md)

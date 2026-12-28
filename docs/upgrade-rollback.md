@@ -34,8 +34,7 @@ the old host.
 - The host must run a **native** installation created by this release's
   `install.sh`. A container installation is refused; export its data and
   reinstall natively instead.
-- Only a published release may be the source. This release recognises 3.0.3
-  and 3.0.7. A host on the retracted 3.0.5 is refused and must be reinstalled
+- Only a published release may be the source. This release recognises 3.0.3, 3.0.7 and 3.1.0. A host on the retracted 3.0.5 is refused and must be reinstalled
   on a published release with its data restored.
 - Run `upgrade.sh` from the unpacked **new** release directory, not from the
   installed `/opt/patchtrack` tree.

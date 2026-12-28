@@ -73,6 +73,7 @@ def write_manifest(tmp_path: Path, data: dict) -> Path:
 
 def test_upgrade_version_must_change_and_cannot_downgrade():
     assert upgrade.validate_upgrade_version("3.0.7", "3.1.0") is None
+    assert upgrade.validate_upgrade_version("3.1.0", "3.2.0") is None
     assert upgrade.validate_upgrade_version("3.0.7", "") is not None
     assert upgrade.validate_upgrade_version("3.0.7", "3.0.7") is not None
     assert upgrade.validate_upgrade_version("3.0.7", "3.0.6") is not None
@@ -81,6 +82,7 @@ def test_upgrade_version_must_change_and_cannot_downgrade():
 
 def test_upgrade_only_starts_from_a_published_release():
     assert upgrade.validate_published_source_version("3.0.7") is None
+    assert upgrade.validate_published_source_version("3.1.0") is None
     assert upgrade.validate_published_source_version("3.0.3") is None
     assert "withdrawn" in upgrade.validate_published_source_version("3.0.5")
     assert "not a published release" in upgrade.validate_published_source_version("3.0.6")
