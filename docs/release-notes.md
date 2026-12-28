@@ -1,12 +1,18 @@
 # Release notes
 
-## Unreleased — native deployment
+## 3.1.0 — 2026-12-28
 
 - **The container deployment was removed.** PatchTrack now ships only the
   native RHEL/Rocky 9 installation: five systemd services around a local
   PostgreSQL cluster, a `patchtrack-backup.service` worker and a
   `patchtrack.target` grouping them. There is no Dockerfile, Compose file,
   image or container runtime.
+- **RPM package.** `scripts/build-rpm.sh` builds a `patchtrack-3.1.0`
+  architecture-specific RPM containing the application tree, systemd units and
+  the pinned Python wheelhouse. `dnf install patchtrack` provisions the
+  virtualenv; `patchtrack-setup` creates the database, secrets and services.
+  The RPM is suitable for a Satellite content view and for an air-gapped local
+  repository.
 - `install.sh`, `uninstall.sh` and `upgrade.sh` were rewritten for the native
   layout. They manage the local database, the virtualenv, file-backed secrets
   and the systemd units, and preserve data unless `--purge-data` is given.
