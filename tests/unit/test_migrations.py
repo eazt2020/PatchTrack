@@ -1,12 +1,10 @@
-"""The migration runner must find its SQL in the source tree and in the image.
+"""The migration runner must find its SQL in the source and installed trees.
 
-In the image the package lives at `/opt/patchtrack/common/patchtrack_common`,
-one level shallower than `services/common/patchtrack_common` in the checkout,
-so a hard-coded `parents[n]` resolves outside the installation in one of the
-two. That is not a cosmetic difference: the runner found no files, reported
-"Applied: nothing (up to date)", and the deployment came up with an empty
-schema — every service then failed on its first query with
-`relation "identity.users" does not exist`.
+A hard-coded ``parents[n]`` resolved outside the installation in one layout,
+so the runner found no files, reported "Applied: nothing (up to date)", and
+the deployment came up with an empty schema — every service then failed on its
+first query with ``relation "identity.users" does not exist``. The runner
+walks up until it finds ``deploy/postgres/migrations`` instead.
 """
 
 from __future__ import annotations
@@ -27,10 +25,13 @@ def test_finds_the_migrations_in_the_source_tree() -> None:
     assert found.is_dir()
 
 
-def test_finds_the_migrations_in_the_image_layout(tmp_path: Path) -> None:
-    # The image copies services/common to /opt/patchtrack/common, so the
-    # package is one level shallower than in the checkout.
-    installed = tmp_path / "opt" / "patchtrack" / "common" / "patchtrack_common"
+def test_finds_the_migrations_in_the_installed_layout(tmp_path: Path) -> None:
+    # The installer copies the whole release to /opt/patchtrack, so the
+    # package keeps its services/common depth but sits under the install root.
+    installed = (
+        tmp_path / "opt" / "patchtrack" / "services" / "common"
+        / "patchtrack_common"
+    )
     installed.mkdir(parents=True)
     module = installed / "migrate.py"
     module.write_text("", encoding="utf-8")

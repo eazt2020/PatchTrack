@@ -215,8 +215,8 @@ Acceptance criteria:
 
 - [ ] The installation procedure contains no `setenforce 0` and no
       verification bypass.
-- [ ] Containers run non-root with a read-only root filesystem and no
-      capabilities.
+- [ ] The services run as an unprivileged systemd account with a filesystem
+      that is read-only apart from the data directory, and no capabilities.
 - [ ] Backups and a restore are documented and tested.
 - [ ] The stack can be installed with no internet access.
 

@@ -42,11 +42,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: deploy/container/requirements*.txt
+          cache-dependency-path: deploy/requirements/requirements*.txt
       - name: Install dependencies from the hashed lock
         run: |
-          pip install --require-hashes -r deploy/container/requirements.lock.txt
-          pip install -r deploy/container/requirements-dev.txt
+          pip install --require-hashes -r deploy/requirements/requirements.lock.txt
+          pip install -r deploy/requirements/requirements-dev.txt
       - name: Run the suite
         # Integration tests create their own database when PostgreSQL is
         # reachable; without it they skip, so this job catches both.

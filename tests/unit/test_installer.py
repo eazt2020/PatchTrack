@@ -1,9 +1,9 @@
 """The guided installer checks inputs before it changes the host.
 
-These tests exercise the pure validation, configuration rendering and rollback
-ordering. They do not install packages, start containers or touch the host;
-the destructive path belongs to the installer's own preflight and is covered by
-``install.sh --check`` on a target host.
+These tests exercise the pure validation, native unit rendering, environment
+rendering and rollback ordering. They do not install packages, start services
+or touch the host; the destructive path belongs to the installer's own
+preflight and is covered by ``install.sh --check`` on a target host.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ def test_installer_validates_the_certificate_name_and_accounts():
     assert installer.validate_hostname("bad_name.example.com") is not None
     assert installer.validate_service_user("patchtrack") is None
     assert installer.validate_service_user("PatchTrack") is not None
+    assert installer.validate_service_user("root") is not None
     assert installer.validate_admin_username("admin.user") is None
     assert installer.validate_admin_username("ab") is not None
 
@@ -91,38 +92,82 @@ def test_generated_environment_contains_no_bootstrap_secret():
     cfg = installer.Config()
     text = installer.build_env(cfg, "patchtrack")
 
-    assert "PATCHTRACK_JWT_SECRET=\n" in text
-    assert "PATCHTRACK_SERVICE_TOKEN=\n" in text
-    assert "PATCHTRACK_DATABASE_URL=\n" in text
-    assert "POSTGRES_PASSWORD=\n" in text
+    assert "PATCHTRACK_JWT_SECRET=\n" not in text
+    assert "PATCHTRACK_SERVICE_TOKEN=\n" not in text
+    assert "PATCHTRACK_DATABASE_URL=\n" not in text
+    assert "PATCHTRACK_DATABASE_URL_FILE=/etc/patchtrack/secrets/database_url" in text
+    assert "PATCHTRACK_JWT_SECRET_FILE=/etc/patchtrack/secrets/jwt_secret" in text
     assert "CHANGE_ME" not in text
     assert "PATCHTRACK_BIND_ADDRESS=0.0.0.0" in text
     assert "PATCHTRACK_TLS_ENABLED=true" in text
+    assert "PATCHTRACK_IDENTITY_URL=http://127.0.0.1:8001" in text
+    assert "docker" not in text.lower()
+    assert "compose" not in text.lower()
 
 
-def test_the_systemd_service_owns_the_whole_compose_stack(tmp_path):
+def test_generated_ports_bind_backends_to_loopback_and_gateway_to_the_public_address():
+    cfg = installer.Config(bind_address="192.0.2.10", gateway_port=8443)
+    ports = installer.build_ports(cfg)
+
+    for service, port in installer.BACKEND_PORTS.items():
+        assert ports[service] == f"PORT={port}\nHOST=127.0.0.1\n"
+    assert ports["gateway"] == "PORT=8443\nHOST=192.0.2.10\n"
+
+
+def test_native_systemd_units_are_rendered_for_the_installation(tmp_path):
+    cfg = installer.Config(
+        install_dir=tmp_path / "opt" / "patchtrack",
+        config_dir=tmp_path / "etc" / "patchtrack",
+        data_dir=tmp_path / "var" / "patchtrack",
+        venv_dir=tmp_path / "opt" / "venv",
+        service_user="patchtrack",
+    )
+    units = installer.render_units(cfg)
+
+    assert set(units) == {
+        "patchtrack.service",
+        "patchtrack.target",
+        "patchtrack@.service",
+        "patchtrack-migrate.service",
+        "patchtrack-backup.service",
+    }
+    instance = units["patchtrack@.service"]
+    assert "Type=simple" in instance
+    assert f"User={cfg.service_user}" in instance
+    assert f"EnvironmentFile={cfg.env_file}" in instance
+    assert f"EnvironmentFile={cfg.ports_dir}/%i" in instance
+    assert f"ExecStart={cfg.venv_dir}/bin/python -m patchtrack_common.serve" in instance
+    assert "--host ${HOST} --port ${PORT}" in instance
+    assert f"ReadWritePaths={cfg.data_dir}" in instance
+    assert "NoNewPrivileges=true" in instance
+    assert "ProtectSystem=strict" in instance
+
+    target = units["patchtrack.target"]
+    for service in installer.SERVICES:
+        assert f"patchtrack@{service}.service" in target
+    assert "patchtrack-backup.service" in target
+
+    app = units["patchtrack.service"]
+    assert "ExecStart=/usr/bin/systemctl start patchtrack.target" in app
+
+    backup = units["patchtrack-backup.service"]
+    assert f"ExecStart={cfg.install_dir}/deploy/backup/backup-worker.sh" in backup
+
+    for text in units.values():
+        assert installer.SYSTEMD_UNIT_MARKER in text
+        assert "docker" not in text.lower()
+        assert "compose" not in text.lower()
+        assert "podman" not in text.lower()
+
+
+def test_systemd_unit_ownership_requires_the_marker_and_the_install_path(tmp_path):
     install_dir = tmp_path / "opt" / "patchtrack"
-
-    docker = installer.compose_service_unit(install_dir, "docker")
-    assert "Type=simple" in docker
-    assert f"WorkingDirectory={install_dir}" in docker
-    assert f"ConditionPathExists={install_dir}/docker-compose.yml" in docker
-    assert "Requires=docker.service" in docker
-    assert "/usr/bin/docker compose -f docker-compose.yml " \
-           "-f docker-compose.secrets.yml up --remove-orphans" in docker
-    assert "/usr/bin/docker compose -f docker-compose.yml " \
-           "-f docker-compose.secrets.yml stop" in docker
-    assert "TimeoutStopSec=180" in docker
-    assert "WantedBy=multi-user.target" in docker
-    assert installer.SYSTEMD_UNIT_MARKER in docker
-
-    podman = installer.compose_service_unit(install_dir, "podman")
-    assert "/usr/bin/podman-compose" in podman
-    assert "docker.service" not in podman
-
-    assert installer.systemd_unit_is_installer_owned(docker, install_dir)
+    text = installer.render_instance_unit(
+        installer.Config(install_dir=install_dir)
+    )
+    assert installer.systemd_unit_is_installer_owned(text, install_dir)
     assert not installer.systemd_unit_is_installer_owned(
-        docker, tmp_path / "opt" / "elsewhere"
+        text, tmp_path / "opt" / "elsewhere"
     )
     assert not installer.systemd_unit_is_installer_owned(
         "[Unit]\nDescription=Something else\n", install_dir
@@ -146,6 +191,19 @@ def test_installer_validates_the_proxy_and_bypass_list():
     assert installer.validate_no_proxy("local host") is not None
 
 
+def test_installer_validates_the_database_url():
+    assert installer.validate_database_url("") is None
+    assert installer.validate_database_url(
+        "postgresql+psycopg://patchtrack:pw@127.0.0.1:5432/patchtrack?sslmode=prefer"
+    ) is None
+    assert installer.validate_database_url(
+        "postgresql://patchtrack:pw@127.0.0.1:5432/patchtrack"
+    ) is not None
+    assert installer.validate_database_url(
+        "postgresql+psycopg://patchtrack:pw@127.0.0.1:5432"
+    ) is not None
+
+
 def test_proxy_display_never_shows_credentials():
     assert installer.display_proxy("") == "direct access"
     assert installer.display_proxy("http://proxy.example.com:3128") == (
@@ -159,27 +217,15 @@ def test_proxy_display_never_shows_credentials():
 def test_generated_environment_applies_the_proxy_to_the_services():
     cfg = installer.Config(
         proxy_url="http://user:secret@proxy.example.com:3128",
-        no_proxy="localhost,127.0.0.1,postgres",
+        no_proxy="localhost,127.0.0.1",
     )
     text = installer.build_env(cfg, "patchtrack")
 
     assert "HTTP_PROXY='http://user:secret@proxy.example.com:3128'" in text
     assert "HTTPS_PROXY='http://user:secret@proxy.example.com:3128'" in text
-    assert "NO_PROXY='localhost,127.0.0.1,postgres'" in text
-    # Bootstrap secrets remain file-backed.
-    assert "PATCHTRACK_JWT_SECRET=\n" in text
-    assert "PATCHTRACK_DATABASE_URL=\n" in text
-
+    assert "NO_PROXY='localhost,127.0.0.1'" in text
+    assert "PATCHTRACK_JWT_SECRET_FILE=" in text
     assert "HTTP_PROXY" not in installer.build_env(installer.Config(), "patchtrack")
-
-
-def test_docker_proxy_unit_escapes_systemd_expansion():
-    cfg = installer.Config(proxy_url="http://user:p%41ss@proxy.example.com:3128")
-    unit = installer.docker_proxy_unit(cfg)
-
-    assert unit.startswith("[Service]\nEnvironment=")
-    assert "HTTP_PROXY=http://user:p%%41ss@proxy.example.com:3128" in unit
-    assert '"NO_PROXY=' in unit
 
 
 def test_command_environment_is_unchanged_without_a_proxy(monkeypatch):
@@ -191,7 +237,6 @@ def test_command_environment_is_unchanged_without_a_proxy(monkeypatch):
     assert environment["PATCHTRACK_INSTALL_TEST"] == "kept"
     assert environment["HTTPS_PROXY"] == "http://proxy.example.com:3128"
     assert environment["http_proxy"] == "http://proxy.example.com:3128"
-    assert environment["DOCKER_BUILDKIT"] == "1"
 
 
 def test_probe_uses_loopback_when_the_gateway_is_published_on_all_interfaces():
@@ -201,6 +246,18 @@ def test_probe_uses_loopback_when_the_gateway_is_published_on_all_interfaces():
 
     cfg = installer.Config(bind_address="192.0.2.10", gateway_port=8443)
     assert cfg.probe_host == "192.0.2.10"
+
+
+def test_the_database_url_uses_the_generated_password_for_a_local_cluster():
+    cfg = installer.Config(db_name="patchtrack", db_role="patchtrack")
+    cfg.db_password = "abc123"
+    assert cfg.database_url_value() == (
+        "postgresql+psycopg://patchtrack:abc123@127.0.0.1:5432/"
+        "patchtrack?sslmode=prefer"
+    )
+
+    cfg.database_url = "postgresql+psycopg://other@db.example/patchtrack"
+    assert cfg.database_url_value() == cfg.database_url
 
 
 def test_rollback_runs_actions_in_reverse_order():
@@ -213,17 +270,15 @@ def test_rollback_runs_actions_in_reverse_order():
             self.calls.append(self.label)
 
     calls = []
-    subject = installer.Installer(
-        installer.Config(), installer.RuntimePlan("docker", install_packages=False)
-    )
+    subject = installer.Installer(installer.Config())
     subject.actions = [
         Recording("directory", calls),
         Recording("files", calls),
-        Recording("compose", calls),
+        Recording("services", calls),
     ]
 
     assert subject.rollback() is True
-    assert calls == ["compose", "files", "directory"]
+    assert calls == ["services", "files", "directory"]
 
 
 def test_rollback_stops_before_removing_protected_paths():
@@ -231,58 +286,24 @@ def test_rollback_stops_before_removing_protected_paths():
         installer.remove_tree(Path("/etc"))
 
 
-def test_rollback_removes_container_stores_the_installation_created(monkeypatch):
-    import types
+def test_removing_the_instance_template_stops_every_instance(monkeypatch):
+    calls = []
 
-    monkeypatch.setattr(
-        installer, "run_command",
-        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(installer, "wait_for", lambda *a, **k: None)
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        import types
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    docker = installer.Installer(
-        installer.Config(), installer.RuntimePlan("docker", install_packages=False)
-    )
-    monkeypatch.setattr(docker, "configure_docker_proxy", lambda: None)
-    docker._data_existed = {path: False for path in docker._data_dirs}
-    docker.start_runtime()
+    monkeypatch.setattr(installer, "run_command", fake_run)
+    monkeypatch.setattr(installer, "SYSTEMD_DIR", Path("/tmp/systemd"))
+    action = installer.SystemdUnit(Path("/tmp/systemd/patchtrack@.service"))
+    action.rollback()
 
-    removed = [
-        action.path for action in docker.actions
-        if isinstance(action, installer.RemoveTree)
-    ]
-    assert removed == [Path("/var/lib/docker"), Path("/var/lib/containerd")]
-
-    podman = installer.Installer(
-        installer.Config(), installer.RuntimePlan("podman", install_packages=False)
-    )
-    podman._data_existed = {path: False for path in podman._data_dirs}
-    podman.start_runtime()
-
-    removed = [
-        action.path for action in podman.actions
-        if isinstance(action, installer.RemoveTree)
-    ]
-    assert removed == [Path("/var/lib/containers")]
-
-
-def test_pre_existing_container_store_is_not_removed_on_rollback(monkeypatch):
-    import types
-
-    monkeypatch.setattr(
-        installer, "run_command",
-        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(installer, "wait_for", lambda *a, **k: None)
-    subject = installer.Installer(
-        installer.Config(), installer.RuntimePlan("docker", install_packages=False)
-    )
-    monkeypatch.setattr(subject, "configure_docker_proxy", lambda: None)
-    subject._data_existed = {path: True for path in subject._data_dirs}
-
-    subject.start_runtime()
-
-    assert not any(isinstance(action, installer.RemoveTree) for action in subject.actions)
+    stopped = [call for call in calls if call[:2] == ["systemctl", "disable"]]
+    assert len(stopped) == len(installer.SERVICES)
+    assert {
+        call[3] for call in stopped
+    } == {f"patchtrack@{name}.service" for name in installer.SERVICES}
 
 
 class _FakeGateway:
@@ -383,7 +404,7 @@ def fake_gateway(tmp_path):
 
 def test_installer_verifies_the_new_administrator_session(fake_gateway):
     gateway, cfg = fake_gateway()
-    subject = installer.Installer(cfg, installer.RuntimePlan("docker", install_packages=False))
+    subject = installer.Installer(cfg)
 
     subject.create_administrator()
 
@@ -394,14 +415,14 @@ def test_installer_verifies_the_new_administrator_session(fake_gateway):
 
 def test_installer_fails_when_the_verified_session_is_not_the_new_admin(fake_gateway):
     _, cfg = fake_gateway(me_username="someone-else")
-    subject = installer.Installer(cfg, installer.RuntimePlan("docker", install_packages=False))
+    subject = installer.Installer(cfg)
 
     with pytest.raises(installer.InstallerError, match="does not belong"):
         subject.create_administrator()
     assert subject.admin_created is False
 
 
-def test_installer_help_is_safe_to_run_without_root(tmp_path):
+def test_installer_help_is_safe_to_run_without_root():
     import subprocess
     import sys
 
@@ -413,209 +434,134 @@ def test_installer_help_is_safe_to_run_without_root(tmp_path):
     assert result.returncode == 0
     assert "--check" in result.stdout
     assert "--yes" in result.stdout
+    assert "--offline" in result.stdout
+    assert "--database-url" in result.stdout
 
 
-def test_installer_accepts_airgap_options():
+def test_installer_accepts_native_options():
     args = installer.parse_args(
-        ["--airgap", "--bundle-dir", "/srv/bundles/patchtrack-3.0.0", "--check"]
+        ["--offline", "--wheelhouse", "/srv/wheels", "--database-url",
+         "postgresql+psycopg://patchtrack@db.example/patchtrack", "--check"]
     )
 
-    assert args.airgap is True
-    assert args.bundle_dir == "/srv/bundles/patchtrack-3.0.0"
-    assert installer.validate_bundle_dir("/srv/bundles/patchtrack-3.0.0") is None
-    assert installer.validate_bundle_dir("bundles/patchtrack") is not None
-
-
-def test_airgap_bundle_checksum_verification_detects_tampering(tmp_path):
-    import hashlib
-
-    archive = tmp_path / "postgres-17.tar"
-    archive.write_bytes(b"postgres image archive")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (tmp_path / installer.AIRGAP_SUMS).write_text(
-        f"{digest}  {archive.name}\n"
-    )
-
-    ok, detail = installer.verify_bundle(tmp_path)
-    assert ok is True
-    assert "1 file(s) verified" in detail
-
-    archive.write_bytes(b"tampered")
-    ok, detail = installer.verify_bundle(tmp_path)
-    assert ok is False
-    assert archive.name in detail
-
-
-def test_airgap_bundle_checksum_verification_requires_the_sums_file(tmp_path):
-    ok, detail = installer.verify_bundle(tmp_path)
-
-    assert ok is False
-    assert installer.AIRGAP_SUMS in detail
-
-
-def test_airgap_preflight_checks_the_bundle_and_skips_registry_probes(tmp_path):
-    import hashlib
-
-    version = installer.Config().version
-    archives = installer.bundle_archives(version)
-    for key in ("app", "base", "postgres"):
-        (tmp_path / archives[key]).write_bytes(key.encode())
-    sums = []
-    for title in ("app", "base", "postgres"):
-        name = archives[title]
-        digest = hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
-        sums.append(f"{digest}  {name}")
-    (tmp_path / installer.AIRGAP_SUMS).write_text("\n".join(sums) + "\n")
-
-    cfg = installer.Config(airgap=True, bundle_dir=tmp_path)
-    checks = installer.bundle_preflight_checks(
-        cfg, installer.RuntimePlan("podman", False), runtime_ready=False
-    )
-    by_name = {check.name: check for check in checks}
-
-    assert by_name["air-gap mode"].ok
-    assert by_name["bundle checksums"].ok
-    assert by_name["application image archive"].ok
-    assert by_name["PostgreSQL image archive"].ok
-    assert not any("registry" in name.lower() for name in by_name)
-    assert all(check.ok for check in checks if check.required)
-
-
-def test_airgap_preflight_rejects_a_bundle_missing_a_required_archive(tmp_path):
-    (tmp_path / installer.AIRGAP_SUMS).write_text("")
-    cfg = installer.Config(airgap=True, bundle_dir=tmp_path)
-
-    checks = installer.bundle_preflight_checks(
-        cfg, installer.RuntimePlan("podman", False), runtime_ready=False
-    )
-    by_name = {check.name: check for check in checks}
-
-    assert by_name["application image archive"].ok is False
-    assert by_name["PostgreSQL image archive"].ok is False
-    assert all(
-        check.remediation for check in checks if not check.ok or check.warning
+    assert args.offline is True
+    assert args.wheelhouse == "/srv/wheels"
+    assert args.database_url == (
+        "postgresql+psycopg://patchtrack@db.example/patchtrack"
     )
 
 
-def test_preflight_output_includes_remediation_only_for_problems(capsys):
-    checks = [
-        installer.Check(
-            "memory", False, "1 GiB",
-            remediation="Allocate at least 4 GiB.",
-        ),
-        installer.Check(
-            "container image registry", True, "not reachable",
-            required=False, warning=True,
-            remediation="Use a proxy or an air-gap bundle.",
-        ),
-        installer.Check(
-            "CPU", True, "4 vCPU", remediation="This line should not be printed.",
-        ),
+def test_installer_accepts_the_air_gap_rpm_directory():
+    args = installer.parse_args(
+        ["--offline", "--wheelhouse", "/srv/wheels", "--rpm-dir", "/srv/rpms"]
+    )
+    assert args.rpm_dir == "/srv/rpms"
+    assert args.wheelhouse == "/srv/wheels"
+
+    env = {
+        "PATCHTRACK_INSTALL_RPM_DIR": "/bundle/rpms",
+        "PATCHTRACK_INSTALL_WHEELHOUSE": "/bundle/wheels",
+    }
+    import os
+    old = {name: os.environ.get(name) for name in env}
+    try:
+        os.environ.update(env)
+        cfg = installer.config_from_env(installer.parse_args(["--yes"]))
+        assert cfg.rpm_dir == Path("/bundle/rpms")
+        assert cfg.wheelhouse == Path("/bundle/wheels")
+        assert cfg.offline is True
+    finally:
+        for name, value in old.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def test_offline_rpm_checks_require_every_component(tmp_path):
+    cfg = installer.Config(rpm_dir=tmp_path / "rpms", offline=True)
+    cfg.rpm_dir.mkdir()
+    for name in (
+        "python3.12-3.12.11-1.el9.x86_64.rpm",
+        "python3.12-pip-3.12.11-1.el9.x86_64.rpm",
+        "postgresql-server-16.9-1.el9.x86_64.rpm",
+        "postgresql-16.9-1.el9.x86_64.rpm",
+        "postgresql-contrib-16.9-1.el9.x86_64.rpm",
+        "tzdata-2026e-1.el9.noarch.rpm",
+        "ca-certificates-2026.2.92-1.el9.noarch.rpm",
+    ):
+        (cfg.rpm_dir / name).write_text("rpm")
+    checks = installer.local_rpm_checks(cfg)
+    assert checks and all(check.ok for check in checks)
+
+    (cfg.rpm_dir / "postgresql-contrib-16.9-1.el9.x86_64.rpm").unlink()
+    checks = installer.local_rpm_checks(cfg)
+    failed = [check for check in checks if not check.ok]
+    assert any("PostgreSQL contrib" in check.name for check in failed)
+
+
+def test_a_missing_offline_rpm_directory_is_reported(tmp_path):
+    cfg = installer.Config(rpm_dir=tmp_path / "missing", offline=True)
+    checks = installer.local_rpm_checks(cfg)
+    assert len(checks) == 1
+    assert checks[0].ok is False
+
+
+def test_local_rpm_install_disables_every_repository(tmp_path, monkeypatch):
+    import types
+
+    rpm_dir = tmp_path / "rpms"
+    rpm_dir.mkdir()
+    names = [
+        "python3.12-3.12.11-1.el9.x86_64.rpm",
+        "python3.12-pip-3.12.11-1.el9.x86_64.rpm",
+        "postgresql-server-16.9-1.el9.x86_64.rpm",
+        "postgresql-16.9-1.el9.x86_64.rpm",
+        "postgresql-contrib-16.9-1.el9.x86_64.rpm",
+        "tzdata-2026e-1.el9.noarch.rpm",
+        "ca-certificates-2026.2.92-1.el9.noarch.rpm",
     ]
+    for name in names:
+        (rpm_dir / name).write_text("rpm")
 
-    failures, warnings = installer.print_checks(checks)
-    output = capsys.readouterr().out
-
-    assert (failures, warnings) == (1, 1)
-    assert "how to fix: Allocate at least 4 GiB." in output
-    assert "how to fix: Use a proxy or an air-gap bundle." in output
-    assert "This line should not be printed." not in output
-
-
-def test_airgap_installer_loads_images_and_skips_the_build(tmp_path, monkeypatch):
-    import subprocess
-
-    version = installer.Config().version
-    cfg = installer.Config(airgap=True, bundle_dir=tmp_path)
-    subject = installer.Installer(cfg, installer.RuntimePlan("podman", False))
-    state = set()
-
-    def fake_image_exists(runtime, image):
-        if image == cfg.image:
-            return f"localhost/patchtrack:{version}" in state
-        return image in state
-
-    def fake_load(archive):
-        state.add({
-            f"patchtrack-app-{version}.tar":
-                f"docker.io/library/patchtrack:{version}",
-            installer.AIRGAP_POSTGRES_ARCHIVE: installer.AIRGAP_POSTGRES_IMAGE,
-        }[archive.name])
+    calls = []
 
     def fake_run(args, **kwargs):
-        if list(args[:2]) == ["podman", "tag"]:
-            state.add(args[3])
-        elif list(args[:3]) == ["podman", "image", "rm"]:
-            state.discard(args[3])
-        return subprocess.CompletedProcess(args, 0, "", "")
+        calls.append(list(args))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(subject, "load_archive", fake_load)
-    monkeypatch.setattr(installer, "image_exists", fake_image_exists)
     monkeypatch.setattr(installer, "run_command", fake_run)
+    monkeypatch.setattr(installer, "latest_dnf_transaction", lambda: None)
+    monkeypatch.setattr(installer, "find_python", lambda: "/usr/bin/python3.12")
+    monkeypatch.setattr(installer, "command_exists", lambda name: True)
 
-    subject.prepare_images()
-
-    assert subject.prebuilt_image is True
-    assert subject.image_loaded is True
-    assert f"localhost/patchtrack:{version}" in state
-    assert f"docker.io/library/patchtrack:{version}" not in state
-    assert installer.AIRGAP_POSTGRES_IMAGE in state
-
-
-def test_airgap_bundle_must_list_its_required_archives(tmp_path):
-    import hashlib
-
-    archive = tmp_path / "patchtrack-app-3.0.0.tar"
-    archive.write_bytes(b"application image")
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (tmp_path / installer.AIRGAP_SUMS).write_text(
-        f"{digest}  {archive.name}\n"
+    subject = installer.Installer(
+        installer.Config(rpm_dir=rpm_dir, offline=True)
     )
+    subject.install_local_packages()
 
-    ok, detail = installer.verify_bundle(
-        tmp_path, required=(archive.name, installer.AIRGAP_POSTGRES_ARCHIVE)
-    )
-
-    assert ok is False
-    assert installer.AIRGAP_POSTGRES_ARCHIVE in detail
-
-
-def test_airgap_bundle_tolerates_a_removed_optional_archive(tmp_path):
-    import hashlib
-
-    names = ("patchtrack-app-3.0.0.tar", installer.AIRGAP_POSTGRES_ARCHIVE)
-    sums = []
-    for name in names:
-        (tmp_path / name).write_bytes(name.encode())
-        digest = hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
-        sums.append(f"{digest}  {name}")
-    optional = "patchtrack-wheels.tar"
-    (tmp_path / optional).write_bytes(b"optional")
-    digest = hashlib.sha256((tmp_path / optional).read_bytes()).hexdigest()
-    sums.append(f"{digest}  {optional}")
-    (tmp_path / installer.AIRGAP_SUMS).write_text("\n".join(sums) + "\n")
-    (tmp_path / optional).unlink()
-
-    ok, detail = installer.verify_bundle(tmp_path, required=names)
-
-    assert ok is True
-    assert "2 file(s) verified" in detail
+    assert calls
+    command = calls[0]
+    assert command[:4] == ["dnf", "-y", "--disablerepo=*", "--noplugins"]
+    assert command[4] == "--setopt=install_weak_deps=False"
+    assert command[5] == "install"
+    assert {Path(item).name for item in command[6:]} == set(names)
 
 
-def test_airgap_bundle_must_not_overlap_the_install_directories(tmp_path):
-    install_dir = tmp_path / "opt" / "patchtrack"
-    config_dir = tmp_path / "etc" / "patchtrack"
-    bundle = install_dir / "bundle"
-    cfg = installer.Config(
-        install_dir=install_dir,
-        config_dir=config_dir,
-        airgap=True,
-        bundle_dir=bundle,
-    )
-
-    problems = installer.validate_config(cfg)
-
-    assert any("bundle directory must not overlap" in problem for problem in problems)
+def test_the_offline_bundle_builder_covers_release_wheels_and_rpms():
+    script = ROOT / "scripts" / "build-offline-bundle.sh"
+    assert script.is_file()
+    assert script.stat().st_mode & 0o111
+    text = script.read_text()
+    assert "pip download" in text
+    assert "--require-hashes" in text
+    assert "dnf download" in text
+    assert "--resolve --alldeps" in text
+    assert "postgresql-contrib" in text
+    assert "INSTALL.txt" in text
+    assert "SHA256SUMS" in text
+    assert "--rpm-dir" in text
+    assert "docker" not in text.lower()
 
 
 def test_installer_accepts_sample_data_options():
@@ -630,16 +576,18 @@ def test_installer_accepts_sample_data_options():
     assert args.sample_data is True
 
 
-def test_installer_reads_sample_data_from_the_environment(monkeypatch):
+def test_installer_reads_native_configuration_from_the_environment(monkeypatch):
     monkeypatch.setenv("PATCHTRACK_INSTALL_SAMPLE_DATA", "yes")
     monkeypatch.setenv("PATCHTRACK_INSTALL_SAMPLE_ASSETS", "500")
     monkeypatch.setenv("PATCHTRACK_INSTALL_SAMPLE_YEARS", "2")
+    monkeypatch.setenv("PATCHTRACK_INSTALL_DATA_DIR", "/srv/patchtrack-data")
 
     cfg = installer.config_from_env(installer.parse_args(["--yes"]))
 
     assert cfg.sample_data is True
     assert cfg.sample_assets == 500
     assert cfg.sample_years == 2
+    assert cfg.data_dir == Path("/srv/patchtrack-data")
 
 
 def test_sample_data_options_imply_sample_data_and_are_validated(monkeypatch):
@@ -659,28 +607,50 @@ def test_sample_data_options_imply_sample_data_and_are_validated(monkeypatch):
     assert any("sample history years" in item for item in installer.validate_config(cfg))
 
 
-def test_sample_data_command_mounts_secrets_and_scripts_read_only(tmp_path):
-    cfg = installer.Config(
-        install_dir=tmp_path / "opt" / "patchtrack",
-        config_dir=tmp_path / "etc" / "patchtrack",
-        sample_data=True,
-    )
-
-    command = installer.sample_data_command(
-        cfg, "docker", "seed-demo.py", "--assets", "10", "--years", "1"
-    )
-
-    assert command[:4] == ["docker", "run", "--rm", "--network"]
-    assert "patchtrack_default" in command
-    assert f"{cfg.secrets_dir / 'database_url'}:/run/secrets/database_url:ro,z" in command
-    assert f"{cfg.secrets_dir / 'jwt_secret'}:/run/secrets/jwt_secret:ro,z" in command
-    assert (
-        f"{cfg.install_dir / 'scripts' / 'seed-demo.py'}"
-        ":/opt/patchtrack/scripts/seed-demo.py:ro,z"
-    ) in command
-    assert "PATCHTRACK_DATABASE_URL_FILE=/run/secrets/database_url" in command
-    assert "PATCHTRACK_JWT_SECRET_FILE=/run/secrets/jwt_secret" in command
-    assert command[-6:] == [
-        "python", "/opt/patchtrack/scripts/seed-demo.py", "--assets", "10", "--years", "1"
+def test_preflight_output_includes_remediation_only_for_problems(capsys):
+    checks = [
+        installer.Check(
+            "memory", False, "1 GiB",
+            remediation="Allocate at least 4 GiB.",
+        ),
+        installer.Check(
+            "package repository", True, "not reachable",
+            required=False, warning=True,
+            remediation="Use a proxy or an offline wheelhouse.",
+        ),
+        installer.Check(
+            "CPU", True, "4 vCPU", remediation="This line should not be printed.",
+        ),
     ]
-    assert cfg.admin_password not in command
+
+    failures, warnings = installer.print_checks(checks)
+    output = capsys.readouterr().out
+
+    assert (failures, warnings) == (1, 1)
+    assert "how to fix: Allocate at least 4 GiB." in output
+    assert "note: Use a proxy or an offline wheelhouse." in output
+    assert "This line should not be printed." not in output
+
+
+def test_the_requirements_live_outside_the_removed_container_directory():
+    requirements = ROOT / "deploy" / "requirements"
+    assert (requirements / "requirements.txt").is_file()
+    assert (requirements / "requirements.lock.txt").is_file()
+    assert (requirements / "requirements-dev.txt").is_file()
+    assert not (ROOT / "deploy" / "container").exists()
+    assert not (ROOT / "docker-compose.yml").exists()
+    assert not (ROOT / "docker-compose.secrets.yml").exists()
+
+
+def test_runtime_requirements_are_exactly_pinned_and_hashed():
+    requirements = ROOT / "deploy" / "requirements"
+    direct = [
+        line.strip() for line in (requirements / "requirements.txt").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert direct
+    for line in direct:
+        assert "==" in line, line
+    lock = (requirements / "requirements.lock.txt").read_text()
+    assert "--hash=sha256:" in lock
+    assert "fastapi==" in lock

@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Guided PatchTrack installer for RHEL 9 / Rocky 9.
+"""Guided PatchTrack installer for RHEL 9 / Rocky 9 (native deployment).
 
-The installer is deliberately a thin wrapper around the documented deployment:
+PatchTrack runs as five small FastAPI services on one host around a local
+PostgreSQL cluster. There is no container runtime and no Compose project:
 
-1. it checks the host and every dependency it needs *before* changing anything;
-2. it asks for the few parameters a deployment must choose;
-3. it installs the container runtime if asked, creates a service account,
-   installs the application, generates every bootstrap secret and starts the
-   stack;
-4. it verifies the result end to end (HTTPS, every service, migrations and the
-   first administrator);
-5. if any step fails, it reverses exactly the actions it recorded, newest
-   first. A target directory that already holds a PatchTrack deployment is
-   refused rather than overwritten, and a rollback never removes a directory
-   that existed before the installer ran.
+1. preflight checks the host, the target paths, the ports, PostgreSQL, Python
+   and every dependency before anything is changed;
+2. the installer installs missing distribution packages, initialises and
+   starts PostgreSQL, creates the database role and database, creates the
+   service account, installs the application into a virtualenv and writes the
+   systemd units;
+3. it starts the services, applies migrations and verifies the result end to
+   end (HTTPS, every service, the database and the first administrator);
+4. if any step fails it reverses exactly the actions it recorded, newest
+   first. A target directory that already holds a deployment is refused rather
+   than overwritten, and a rollback never removes a directory that existed
+   before the installer ran.
 
 Nothing in this file prints a generated secret. The administrator password is
 read without echo, used once for the bootstrap request and never written to
@@ -43,39 +45,48 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from http.cookiejar import CookieJar
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_VERSION = "3.0.7"
 DEFAULT_INSTALL_DIR = Path("/opt/patchtrack")
 DEFAULT_CONFIG_DIR = Path("/etc/patchtrack")
+DEFAULT_DATA_DIR = Path("/var/lib/patchtrack")
+DEFAULT_VENV_DIR = Path("/opt/patchtrack-venv")
 DEFAULT_SERVICE_USER = "patchtrack"
 DEFAULT_BIND = "0.0.0.0"
-DEFAULT_PORT = 8005
-COMPOSE_PROJECT = "patchtrack"
+DEFAULT_GATEWAY_PORT = 8005
+BACKEND_PORTS = {
+    "identity": 8001,
+    "inventory": 8002,
+    "compliance": 8003,
+    "reporting": 8004,
+}
+SERVICES = ("identity", "inventory", "compliance", "reporting", "gateway")
 SAMPLE_DATA_ASSETS = 100
 SAMPLE_DATA_YEARS = 5
 MAX_SAMPLE_ASSETS = 10_000
 MAX_SAMPLE_YEARS = 10
 MIN_PASSWORD = 12
 MAX_PASSWORD = 512
-DEFAULT_NO_PROXY = (
-    "localhost,127.0.0.1,::1,postgres,identity,inventory,compliance,"
-    "reporting,gateway,migrate"
+DEFAULT_DB_NAME = "patchtrack"
+DEFAULT_DB_ROLE = "patchtrack"
+DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1"
+SYSTEMD_DIR = Path("/etc/systemd/system")
+SYSTEMD_UNIT_NAMES = (
+    "patchtrack.service",
+    "patchtrack.target",
+    "patchtrack@.service",
+    "patchtrack-migrate.service",
+    "patchtrack-backup.service",
 )
-DOCKER_PROXY_DROPIN = Path(
-    "/etc/systemd/system/docker.service.d/10-patchtrack-proxy.conf"
-)
-SYSTEMD_SERVICE_NAME = "patchtrack.service"
-SYSTEMD_UNIT_PATH = Path("/etc/systemd/system") / SYSTEMD_SERVICE_NAME
 SYSTEMD_UNIT_MARKER = "Managed by the PatchTrack guided installer"
-AIRGAP_SUMS = "SHA256SUMS"
-AIRGAP_POSTGRES_IMAGE = "docker.io/library/postgres:17"
-AIRGAP_BASE_ARCHIVE = "ubi9-python-312.tar"
-AIRGAP_POSTGRES_ARCHIVE = "postgres-17.tar"
+PGDATA = Path("/var/lib/pgsql/data")
+PG_HBA = PGDATA / "pg_hba.conf"
+PG_HBA_MARKER = "# BEGIN PATCHTRACK MANAGED"
 
 # Directories the installer must never remove as a whole, even if a malformed
 # rollback record somehow names one of them.
@@ -138,24 +149,22 @@ def run_command(
 ) -> subprocess.CompletedProcess:
     """Run a command without a shell and with a predictable failure mode."""
     printable = shlex.join([str(a) for a in args])
-    try:
-        result = subprocess.run(
-            [str(a) for a in args],
-            cwd=str(cwd) if cwd else None,
-            text=True,
-            capture_output=capture,
-            check=False,
-            env=env,
-        )
-    except FileNotFoundError as exc:
-        raise InstallerError(f"required command not found: {args[0]}") from exc
+    if not capture:
+        info(printable)
+    result = subprocess.run(
+        [str(a) for a in args],
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=capture,
+        text=True,
+        check=False,
+    )
     if check and result.returncode != 0:
-        detail = ""
-        if capture:
-            detail = (result.stderr or result.stdout or "").strip()
-            if detail:
-                detail = f": {detail.splitlines()[-1][:300]}"
-        raise InstallerError(f"command failed ({result.returncode}): {printable}{detail}")
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise InstallerError(
+            f"command failed ({result.returncode}): {printable}"
+            + (f": {detail[-1]}" if detail else "")
+        )
     return result
 
 
@@ -165,641 +174,238 @@ def command_exists(name: str) -> bool:
 
 def command_version(args: Sequence[str], pattern: str) -> Optional[str]:
     try:
-        result = run_command(args, capture=True, check=False)
-    except InstallerError:
+        result = subprocess.run(
+            [str(a) for a in args], capture_output=True, text=True, check=False
+        )
+    except OSError:
         return None
-    if result.returncode != 0:
-        return None
-    match = re.search(pattern, f"{result.stdout} {result.stderr}")
+    match = re.search(pattern, result.stdout + result.stderr)
     return match.group(1) if match else None
 
 
-# ----------------------------------------------------------------------- inputs
+# --------------------------------------------------------------- validation
 
 def _path_error(value: str) -> Optional[str]:
-    if not value.startswith("/"):
-        return "must be an absolute path"
-    if value != "/" and value.endswith("/"):
-        value = value.rstrip("/")
-    if any(part in ("", ".", "..") for part in value.split("/")[1:]):
-        return "must not contain empty, '.' or '..' path segments"
-    if not re.fullmatch(r"/[A-Za-z0-9._/-]+", value):
-        return "may contain only letters, digits, '.', '_', '-' and '/'"
+    if not value:
+        return "a path is required"
     path = Path(value)
-    if path in PROTECTED_PATHS or len(path.parts) < 2:
-        return "must be a dedicated application directory, not a system directory"
+    if not path.is_absolute():
+        return "use an absolute path"
+    if ".." in path.parts:
+        return "the path must not contain '..'"
     return None
 
 
 def clean_path(value: str) -> Path:
-    return Path(value.rstrip("/") if value != "/" else value)
+    return Path(os.path.abspath(os.path.expanduser(value)))
 
 
 def validate_install_path(value: str, label: str = "path") -> Optional[str]:
     problem = _path_error(value)
     if problem:
-        return f"{label} {problem}"
-    path = clean_path(value).resolve()
+        return problem
+    path = clean_path(value)
+    for protected in PROTECTED_PATHS:
+        if path == protected:
+            return f"{label} must not be {protected}"
     source = REPO_ROOT.resolve()
-    if path == source:
-        return "must not be the source directory the installer is running from"
     try:
-        path.relative_to(source)
-        return "must not be inside the source directory"
+        path.resolve().relative_to(source)
+        return f"{label} must not be inside the source directory"
     except ValueError:
         pass
     try:
-        source.relative_to(path)
-        return "must not contain the source directory"
+        source.relative_to(path.resolve())
+        return f"{label} must not contain the source directory"
     except ValueError:
         pass
     return None
 
 
 def paths_overlap(first: Path, second: Path) -> bool:
-    first = first.resolve()
-    second = second.resolve()
     try:
-        first.relative_to(second)
+        first.resolve().relative_to(second.resolve())
         return True
     except ValueError:
         pass
     try:
-        second.relative_to(first)
+        second.resolve().relative_to(first.resolve())
         return True
     except ValueError:
         return False
 
 
 def validate_bind(value: str) -> Optional[str]:
-    import ipaddress
-
+    if not value:
+        return "a bind address is required"
     try:
-        address = ipaddress.ip_address(value)
-    except ValueError:
-        return "must be an IPv4 address such as 0.0.0.0 or 192.0.2.10"
-    if address.version != 4:
-        return "only IPv4 bind addresses are supported"
-    if address.is_multicast or address == ipaddress.IPv4Address("255.255.255.255"):
-        return "must be a unicast address"
+        socket.inet_aton(value)
+    except OSError:
+        return "use an IPv4 address such as 0.0.0.0 or 127.0.0.1"
     return None
 
 
 def validate_port(value: str) -> Optional[str]:
     try:
         port = int(value, 10)
-    except ValueError:
-        return "must be a whole number"
+    except (TypeError, ValueError):
+        return "use a number between 1 and 65535"
     if not 1 <= port <= 65535:
-        return "must be between 1 and 65535"
+        return "use a number between 1 and 65535"
     return None
 
 
 def validate_hostname(value: str) -> Optional[str]:
+    if not value:
+        return None
     if len(value) > 253:
-        return "is too long"
-    labels = value.split(".")
-    if any(not label or len(label) > 63 for label in labels):
-        return "is not a valid DNS name or IP address"
-    for label in labels:
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label):
-            return "is not a valid DNS name or IP address"
+        return "the hostname is too long"
+    if re.fullmatch(r"[0-9.]+", value):
+        try:
+            socket.inet_aton(value)
+        except OSError:
+            return "use a valid IPv4 address or DNS name"
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", value):
+        return "use a DNS name without spaces, underscores or a trailing dot"
     return None
 
 
 def validate_service_user(value: str) -> Optional[str]:
-    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value):
-        return "must start with a lowercase letter and use only lowercase letters, digits, '_' or '-'"
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", value or ""):
+        return "use a lowercase account name (letters, digits, _ and -)"
+    if value in ("root", "postgres", "nobody"):
+        return "choose an account other than a system account"
     return None
 
 
 def validate_admin_username(value: str) -> Optional[str]:
-    if not re.fullmatch(r"[A-Za-z0-9._-]{3,150}", value):
-        return "must be 3-150 characters: letters, digits, '.', '_' or '-'"
+    if not re.fullmatch(r"[A-Za-z0-9._-]{3,150}", value or ""):
+        return "use 3-150 characters: letters, digits, dot, underscore or hyphen"
     return None
 
 
 def validate_email(value: str) -> Optional[str]:
     if not value:
         return None
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
-        return "must be a valid email address, or left empty"
-    # The identity service validates this field with pydantic's EmailStr,
-    # which refuses the reserved suffixes below. Rejecting them here keeps a
-    # fresh installation from passing preflight and then failing after the
-    # stack is already running.
-    suffix = value.rsplit("@", 1)[1].lower().rstrip(".").rsplit(".", 1)[-1]
-    if suffix in ("arpa", "invalid", "local", "localhost", "onion", "test"):
-        return (
-            "must not use a reserved domain suffix (.arpa, .invalid, .local, "
-            ".localhost, .onion or .test); use a real domain or leave it empty"
-        )
+    if len(value) > 320 or value.count("@") != 1:
+        return "use a valid email address, or leave it blank"
+    local, domain = value.split("@", 1)
+    if not local or not domain or " " in value:
+        return "use a valid email address, or leave it blank"
+    # pydantic's EmailStr refuses these reserved TLDs. Match the last label,
+    # not the whole suffix: `corp.example` is a normal internal domain.
+    if domain.lower().rstrip(".").rsplit(".", 1)[-1] in (
+        "arpa", "invalid", "local", "localhost", "onion", "test",
+    ):
+        return "use a domain the identity service will accept"
+    if not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", domain):
+        return "use a domain with a public-looking suffix"
     return None
 
 
 def validate_proxy(value: str) -> Optional[str]:
-    """Accept an empty value (direct access) or an http(s) proxy URL."""
     if not value:
         return None
-    if any(character.isspace() or ord(character) < 32 for character in value):
-        return "must not contain whitespace or control characters"
-    if any(character in value for character in "\"'`\\"):
-        return "must not contain quotes, backticks or backslashes"
     try:
-        parts = urllib.parse.urlsplit(value)
+        parsed = urllib.parse.urlsplit(value)
     except ValueError:
-        return "is not a valid proxy URL"
-    if parts.scheme not in ("http", "https"):
-        return "must start with http:// or https://"
-    if not parts.hostname:
-        return "must include a proxy host name or address"
-    try:
-        port = parts.port
-    except ValueError:
-        return "has an invalid port"
-    if port is not None and not 1 <= port <= 65535:
-        return "has an invalid port"
-    if parts.path not in ("", "/") or parts.query or parts.fragment:
-        return "must be only scheme, credentials, host and optional port"
+        return "use an http:// or https:// URL"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return "use an http:// or https:// URL"
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return "the proxy URL must not have a path, query or fragment"
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        return "the proxy port must be between 1 and 65535"
+    if any(character.isspace() for character in value) or any(
+        character in value for character in ('"', "'", "\\")
+    ):
+        return "the proxy URL contains characters the environment file cannot hold"
     return None
-
-
-def validate_bundle_dir(value: str) -> Optional[str]:
-    if not value:
-        return None
-    return _path_error(value)
-
-
-def validate_sample_assets(value: str) -> Optional[str]:
-    try:
-        count = int(value, 10)
-    except ValueError:
-        return "must be a whole number"
-    if not 1 <= count <= MAX_SAMPLE_ASSETS:
-        return f"must be between 1 and {MAX_SAMPLE_ASSETS}"
-    return None
-
-
-def validate_sample_years(value: str) -> Optional[str]:
-    try:
-        years = int(value, 10)
-    except ValueError:
-        return "must be a whole number"
-    if not 1 <= years <= MAX_SAMPLE_YEARS:
-        return f"must be between 1 and {MAX_SAMPLE_YEARS}"
-    return None
-
-
-def env_bool(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.strip().lower() in ("1", "true", "yes", "on")
-
-
-def bundle_archives(version: str) -> dict:
-    return {
-        "app": f"patchtrack-app-{version}.tar",
-        "base": AIRGAP_BASE_ARCHIVE,
-        "postgres": AIRGAP_POSTGRES_ARCHIVE,
-    }
-
-
-def _sums_entries(sums: Path) -> set:
-    """The file names listed in a SHA256SUMS file."""
-    entries = set()
-    try:
-        lines = sums.read_text().splitlines()
-    except OSError:
-        return entries
-    for line in lines:
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2:
-            name = parts[1].lstrip("*")
-            entries.add(name[2:] if name.startswith("./") else name)
-    return entries
-
-
-def verify_bundle(bundle_dir: Path, required: Sequence[str] = ()) -> Tuple[bool, str]:
-    """Verify the bundle's SHA256SUMS, including the required archives.
-
-    ``--ignore-missing`` keeps an optional artifact that the operator removed
-    from failing the checksum check; its presence is checked separately.
-    Required archives must be listed so an empty or partial manifest cannot
-    vouch for nothing.
-    """
-    sums = bundle_dir / AIRGAP_SUMS
-    if not sums.is_file():
-        return False, f"{sums} is missing; the bundle cannot be verified"
-    listed = _sums_entries(sums)
-    absent = [name for name in required if name not in listed]
-    if absent:
-        return False, f"{absent[0]} is not listed in {AIRGAP_SUMS}"
-    result = run_command(
-        ["sha256sum", "-c", "--ignore-missing", AIRGAP_SUMS],
-        cwd=bundle_dir, check=False, capture=True,
-    )
-    # Per-file results go to stdout; warnings and missing-file errors go to
-    # stderr. Prefer naming the file that failed over the generic warning.
-    results = (result.stdout or "").strip().splitlines()
-    errors = (result.stderr or "").strip().splitlines()
-    bad = [line for line in results if not line.rstrip().endswith(": OK")]
-    if result.returncode != 0 or bad:
-        if bad:
-            detail = bad[0]
-        elif errors:
-            detail = errors[-1]
-        else:
-            detail = "checksum verification failed"
-        return False, detail[:300]
-    return True, f"{len(results)} file(s) verified"
-
-
-def bundle_preflight_checks(
-    cfg: Config, plan: RuntimePlan, runtime_ready: bool
-) -> List[Check]:
-    """Checks for an air-gapped host, where network probes are irrelevant."""
-    checks = [Check(
-        "air-gap mode",
-        True,
-        "network access is not required; images come from the bundle or the local runtime",
-    )]
-    runtime = plan.runtime
-    archives = bundle_archives(cfg.version)
-
-    if cfg.bundle_dir:
-        bundle = cfg.bundle_dir
-        required = (archives["app"], archives["postgres"])
-        checks.append(Check(
-            "air-gap bundle",
-            bundle.is_dir(),
-            str(bundle) if bundle.is_dir() else f"{bundle} is not a directory",
-            remediation=(
-                "Extract the release bundle to that path, or pass the correct "
-                "directory with --bundle-dir (or PATCHTRACK_INSTALL_BUNDLE_DIR)."
-            ),
-        ))
-        if bundle.is_dir():
-            ok, detail = verify_bundle(bundle, required)
-            checks.append(Check(
-                "bundle checksums", ok, detail,
-                remediation=(
-                    "Re-copy the bundle from the release media and verify it "
-                    "with 'sha256sum -c SHA256SUMS'; do not install from a "
-                    "bundle that fails verification."
-                ),
-            ))
-            for label, name in (
-                ("application", archives["app"]),
-                ("PostgreSQL", archives["postgres"]),
-            ):
-                checks.append(Check(
-                    f"{label} image archive",
-                    (bundle / name).is_file(),
-                    str(bundle / name) if (bundle / name).is_file()
-                    else f"{bundle / name} is missing",
-                    remediation=(
-                        f"Use a complete bundle for version {cfg.version}; the "
-                        f"{label.lower()} image archive is required for an "
-                        "air-gap installation."
-                    ),
-                ))
-            for label, name in (
-                ("pinned base image", archives["base"]),
-                ("source archive", f"patchtrack-{cfg.version}.tar.gz"),
-                ("Python wheels", "patchtrack-wheels"),
-            ):
-                present = (bundle / name).exists()
-                checks.append(Check(
-                    label,
-                    True,
-                    "present in the bundle" if present else
-                    "not present in the bundle; only needed for rebuilds or native installs",
-                    required=False,
-                    warning=not present,
-                    remediation=(
-                        f"Add {name} to the bundle on the connected host if this "
-                        "host must rebuild the image, run a native install or use "
-                        "the optional dashboards; otherwise no action is needed."
-                    ),
-                ))
-    else:
-        app_present = runtime_ready and image_exists(runtime, cfg.image)
-        postgres_present = runtime_ready and image_exists(
-            runtime, AIRGAP_POSTGRES_IMAGE
-        )
-        checks.append(Check(
-            "preloaded application image",
-            app_present,
-            f"{cfg.image} is loaded" if app_present else
-            f"{cfg.image} is not loaded; pass --bundle-dir or load the bundle first",
-            remediation=(
-                f"Pass a verified --bundle-dir, or load the application archive "
-                f"with '{runtime} load -i {archives['app']}' before rerunning."
-            ),
-        ))
-        checks.append(Check(
-            "preloaded PostgreSQL image",
-            postgres_present,
-            f"{AIRGAP_POSTGRES_IMAGE} is loaded" if postgres_present else
-            f"{AIRGAP_POSTGRES_IMAGE} is not loaded; pass --bundle-dir or load the bundle first",
-            remediation=(
-                f"Pass a verified --bundle-dir, or load the PostgreSQL archive "
-                f"with '{runtime} load -i {archives['postgres']}' before rerunning."
-            ),
-        ))
-
-    if plan.install_packages:
-        repo_check = run_command(
-            ["dnf", "-q", "repolist", "--enabled"], capture=True, check=False
-        ) if command_exists("dnf") else None
-        repos = [
-            line for line in (repo_check.stdout or "").splitlines()[1:]
-            if line.strip()
-        ] if repo_check is not None and repo_check.returncode == 0 else []
-        checks.append(Check(
-            "local package repository",
-            bool(repos),
-            f"{len(repos)} enabled repository/repositories; confirm they are local, "
-            "because air-gap mode does not add a remote Docker repository"
-            if repos else
-            "no enabled dnf repository can supply the container runtime",
-            remediation=(
-                "Enable a local dnf repository containing docker-ce and "
-                "docker-compose-plugin (or podman and podman-compose), or "
-                "preinstall the runtime and rerun the check."
-            ),
-        ))
-    return checks
 
 
 def validate_no_proxy(value: str) -> Optional[str]:
     if not value:
         return None
-    for token in value.split(","):
-        token = token.strip()
-        if not token:
-            return "must not contain empty entries"
-        if not re.fullmatch(r"[A-Za-z0-9.*_:\[\]/-]+", token):
-            return f"contains an invalid host or domain: {token}"
+    for entry in value.split(","):
+        if not entry or any(character.isspace() for character in entry):
+            return "use a comma-separated list without spaces or empty entries"
     return None
 
 
-def display_proxy(value: str) -> str:
-    """Render a proxy URL without exposing credentials."""
+def libpq_url(value: str) -> str:
+    """The same URL with psql's driver-free scheme."""
+    return value.replace("postgresql+psycopg://", "postgresql://", 1)
+
+
+def validate_database_url(value: str) -> Optional[str]:
     if not value:
-        return "direct access"
+        return None
+    if not value.startswith("postgresql+psycopg://"):
+        return "use a postgresql+psycopg:// URL"
+    if any(character.isspace() for character in value):
+        return "the database URL must not contain whitespace"
     try:
-        parts = urllib.parse.urlsplit(value)
+        parsed = urllib.parse.urlsplit(value.replace("postgresql+psycopg://", "postgresql://", 1))
     except ValueError:
-        return "(invalid proxy URL)"
-    if parts.username is None and parts.password is None:
-        return value
-    host = parts.hostname or "proxy"
-    port = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://***@{host}{port}"
+        return "the database URL is not valid"
+    if not parsed.path or parsed.path == "/":
+        return "the database URL must name a database"
+    return None
 
 
-def proxy_environment(cfg: "Config") -> dict:
-    if not cfg.proxy_url:
-        return {}
-    value = cfg.proxy_url
-    return {
-        "HTTP_PROXY": value,
-        "HTTPS_PROXY": value,
-        "http_proxy": value,
-        "https_proxy": value,
-        "NO_PROXY": cfg.no_proxy,
-        "no_proxy": cfg.no_proxy,
-    }
+def validate_identifier(value: str, label: str) -> Optional[str]:
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", value or ""):
+        return f"{label} must start with a letter or underscore and use lowercase letters, digits and _"
+    return None
 
 
-def command_environment(cfg: "Config") -> Optional[dict]:
-    """The installer's environment, with the proxy applied when configured."""
-    if not cfg.proxy_url:
-        return None
-    environment = os.environ.copy()
-    environment.update(proxy_environment(cfg))
-    # BuildKit forwards the proxy variables into RUN steps without placing the
-    # URL (which may contain credentials) on a command line.
-    environment.setdefault("DOCKER_BUILDKIT", "1")
-    return environment
+def env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _ask(label: str, default: str, validator: Callable[[str], Optional[str]]) -> str:
-    while True:
-        suffix = f" [{default}]" if default else ""
-        try:
-            raw = input(f"    {label}{suffix}: ").strip()
-        except EOFError as exc:
-            raise UserCancelled("no input available; rerun interactively or use --yes") from exc
-        value = raw or default
-        problem = validator(value)
-        if problem:
-            warn(f"{label} {problem}")
-            continue
-        return value
-
-
-def _ask_yes_no(label: str, default: bool = True) -> bool:
-    marker = "Y/n" if default else "y/N"
-    while True:
-        try:
-            raw = input(f"    {label} [{marker}]: ").strip().lower()
-        except EOFError as exc:
-            raise UserCancelled("no input available; rerun interactively or use --yes") from exc
-        if not raw:
-            return default
-        if raw in ("y", "yes"):
-            return True
-        if raw in ("n", "no"):
-            return False
-        warn("please answer yes or no")
-
-
-def _ask_password() -> str:
-    while True:
-        try:
-            first = getpass.getpass("    Administrator password (minimum 12 characters): ")
-            if not MIN_PASSWORD <= len(first) <= MAX_PASSWORD:
-                warn(f"password must be {MIN_PASSWORD}-{MAX_PASSWORD} characters")
-                continue
-            second = getpass.getpass("    Repeat administrator password: ")
-        except EOFError as exc:
-            raise UserCancelled("no input available; rerun interactively or use --yes") from exc
-        if first != second:
-            warn("passwords do not match")
-            continue
-        return first
-
-
-def detected_ip() -> Optional[str]:
-    """The address a default route would use. No packet is sent."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def validate_sample_assets(value: str) -> Optional[str]:
     try:
-        sock.connect(("192.0.2.1", 9))
-        return str(sock.getsockname()[0])
-    except OSError:
-        return None
-    finally:
-        sock.close()
+        number = int(value, 10)
+    except (TypeError, ValueError):
+        return "use a whole number"
+    if not 1 <= number <= MAX_SAMPLE_ASSETS:
+        return f"use a number between 1 and {MAX_SAMPLE_ASSETS}"
+    return None
 
 
-def default_hostname() -> str:
-    name = socket.getfqdn().strip()
-    if name and validate_hostname(name) is None:
-        return name
-    return detected_ip() or "localhost"
+def validate_sample_years(value: str) -> Optional[str]:
+    try:
+        number = int(value, 10)
+    except (TypeError, ValueError):
+        return "use a whole number"
+    if not 1 <= number <= MAX_SAMPLE_YEARS:
+        return f"use a number between 1 and {MAX_SAMPLE_YEARS}"
+    return None
 
 
-@dataclass
-class Config:
-    install_dir: Path = DEFAULT_INSTALL_DIR
-    config_dir: Path = DEFAULT_CONFIG_DIR
-    service_user: str = DEFAULT_SERVICE_USER
-    bind_address: str = DEFAULT_BIND
-    gateway_port: int = DEFAULT_PORT
-    tls_hostname: str = field(default_factory=default_hostname)
-    admin_username: str = "admin"
-    admin_display_name: str = "PatchTrack Administrator"
-    admin_email: str = ""
-    admin_password: str = field(default="", repr=False)
-    create_admin: bool = True
-    proxy_url: str = field(default="", repr=False)
-    no_proxy: str = DEFAULT_NO_PROXY
-    airgap: bool = False
-    bundle_dir: Optional[Path] = None
-    sample_data: bool = False
-    sample_assets: int = SAMPLE_DATA_ASSETS
-    sample_years: int = SAMPLE_DATA_YEARS
-    runtime: str = "auto"
-    min_disk_gb: int = 20
-    min_memory_gb: int = 4
-    min_cpu: int = 2
-    allow_permissive: bool = False
-    allow_unsupported_os: bool = False
+# --------------------------------------------------------------- system facts
 
-    @property
-    def secrets_dir(self) -> Path:
-        return self.config_dir / "secrets"
-
-    @property
-    def env_file(self) -> Path:
-        return self.config_dir / ".env"
-
-    @property
-    def version(self) -> str:
-        return os.environ.get("PATCHTRACK_VERSION", DEFAULT_VERSION)
-
-    @property
-    def image(self) -> str:
-        return f"patchtrack:{self.version}"
-
-    @property
-    def probe_host(self) -> str:
-        return "127.0.0.1" if self.bind_address == "0.0.0.0" else self.bind_address
-
-    @property
-    def base_url(self) -> str:
-        return f"https://{self.probe_host}:{self.gateway_port}"
-
-    @property
-    def public_url(self) -> str:
-        host = self.tls_hostname or self.bind_address
-        if host == "0.0.0.0":
-            host = detected_ip() or "127.0.0.1"
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        return f"https://{host}:{self.gateway_port}"
-
-
-# ------------------------------------------------------------------ preflight
-
-@dataclass
-class Check:
-    name: str
-    ok: bool
-    detail: str
-    required: bool = True
-    warning: bool = False
-    # What the operator can do about it. Printed only when the check fails or
-    # warns, so a passing check does not add noise to the preflight report.
-    remediation: str = ""
-
-
-@dataclass
-class RuntimeInfo:
-    docker_bin: bool = False
-    docker_compose: bool = False
-    docker_version: Optional[str] = None
-    compose_version: Optional[str] = None
-    podman_bin: bool = False
-    podman_compose: bool = False
-    podman_version: Optional[str] = None
-    daemon_active: bool = False
-
-    @property
-    def docker_ready(self) -> bool:
-        return self.docker_bin and self.docker_compose
-
-    @property
-    def podman_ready(self) -> bool:
-        return self.podman_bin and self.podman_compose
-
-
-@dataclass
-class RuntimePlan:
-    runtime: str
-    install_packages: bool
-    packages: List[str] = field(default_factory=list)
-    start_docker: bool = False
-
-    @property
-    def label(self) -> str:
-        base = "Docker Engine with Compose v2" if self.runtime == "docker" else "Podman with podman-compose"
-        return f"{base} (will be installed)" if self.install_packages else base
-
-
-def detect_runtime() -> RuntimeInfo:
-    info = RuntimeInfo()
-    info.docker_bin = command_exists("docker")
-    if info.docker_bin:
-        info.docker_version = command_version(["docker", "--version"], r"version\s+([0-9][0-9.]*)")
-        info.docker_compose = command_version(
-            ["docker", "compose", "version"], r"v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)"
-        ) is not None
-        info.compose_version = command_version(
-            ["docker", "compose", "version"], r"v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)"
-        )
-        if command_exists("systemctl"):
-            active = run_command(["systemctl", "is-active", "docker"], capture=True, check=False)
-            info.daemon_active = active.returncode == 0 and active.stdout.strip() == "active"
-    info.podman_bin = command_exists("podman")
-    if info.podman_bin:
-        info.podman_version = command_version(["podman", "--version"], r"version\s+([0-9][0-9.]*)")
-        info.podman_compose = command_exists("podman-compose")
-    return info
-
-
-def os_release() -> dict:
-    values = {}
+def os_release() -> Dict[str, str]:
+    values: Dict[str, str] = {}
     try:
         for line in Path("/etc/os-release").read_text().splitlines():
-            if "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            values[key] = value.strip().strip('"').strip("'")
+            if "=" in line:
+                key, value = line.split("=", 1)
+                values[key] = value.strip().strip('"')
     except OSError:
         pass
     return values
 
 
 def selinux_enforcing() -> Optional[bool]:
-    path = Path("/sys/fs/selinux/enforce")
-    try:
-        return path.read_text().strip() == "1"
-    except OSError:
+    if not command_exists("getenforce"):
         return None
+    result = subprocess.run(["getenforce"], capture_output=True, text=True, check=False)
+    return result.stdout.strip().lower() == "enforcing"
 
 
 def memory_bytes() -> int:
@@ -820,540 +426,825 @@ def nearest_existing(path: Path) -> Path:
 
 
 def free_bytes(path: Path) -> int:
-    return shutil.disk_usage(str(nearest_existing(path))).free
+    try:
+        return shutil.disk_usage(str(nearest_existing(path))).free
+    except OSError:
+        return 0
 
 
 def port_available(bind: str, port: int) -> Tuple[bool, str]:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((bind, port))
-        return True, "free"
     except OSError as exc:
-        return False, str(exc)
+        return False, f"{bind}:{port} is not available ({exc.strerror})"
     finally:
         sock.close()
+    return True, f"{bind}:{port} is available"
 
 
 def directory_state(path: Path) -> Tuple[bool, bool]:
-    """Return (exists, is a directory containing entries)."""
+    """(exists, empty) for a path that must be new or empty."""
+    if path.is_symlink():
+        return True, False
     if not path.exists():
-        return False, False
+        return False, True
     if not path.is_dir():
         return True, False
     try:
-        next(path.iterdir())
-        nonempty = True
-    except StopIteration:
-        nonempty = False
-    return True, nonempty
+        return True, not any(path.iterdir())
+    except OSError:
+        return True, False
 
 
-def target_path_checks(cfg: Config) -> List[Check]:
-    checks = []
+# ------------------------------------------------------------------- checks
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str
+    required: bool = True
+    warning: bool = False
+    remediation: str = ""
+
+
+def target_path_checks(cfg: "Config") -> List[Check]:
+    checks: List[Check] = []
     for label, path in (
-        ("install directory", cfg.install_dir),
+        ("application directory", cfg.install_dir),
         ("configuration directory", cfg.config_dir),
-        ("secrets directory", cfg.secrets_dir),
+        ("data directory", cfg.data_dir),
+        ("virtualenv directory", cfg.venv_dir),
     ):
-        exists, nonempty = directory_state(path)
-        if path.is_symlink():
+        exists, empty = directory_state(path)
+        if exists and not empty:
+            detail = f"{path} exists and is not empty"
+            remediation = (
+                f"Choose another path, or remove {path} after confirming it "
+                "does not hold data you need."
+            )
+            checks.append(Check(label, False, detail, remediation=remediation))
+        elif path.is_symlink():
             checks.append(Check(
-                label, False, f"{path} is a symbolic link; use a real directory",
-                remediation=f"Choose a real directory for {label} instead of a symlink.",
-            ))
-        elif exists and not path.is_dir():
-            checks.append(Check(
-                label, False, f"{path} is not a directory",
-                remediation=f"Remove or rename the file at {path}, or choose another path.",
-            ))
-        elif exists and nonempty:
-            checks.append(Check(
-                label, False, f"{path} is not empty; refusing to overwrite it",
-                remediation=(
-                    f"Use a new empty directory for {label}, or remove the previous "
-                    "installation after confirming it is no longer needed."
-                ),
+                label, False, f"{path} is a symbolic link",
+                remediation="Use a real directory; the installer refuses symlinked targets.",
             ))
         else:
-            checks.append(Check(label, True, f"{path} is available"))
-    if SYSTEMD_UNIT_PATH.exists() or SYSTEMD_UNIT_PATH.is_symlink():
+            checks.append(Check(label, True, str(path)))
+    if paths_overlap(cfg.install_dir, cfg.config_dir):
         checks.append(Check(
-            "systemd service", False,
-            f"{SYSTEMD_UNIT_PATH} already exists; refusing to overwrite it",
-            remediation=(
-                f"Remove or rename {SYSTEMD_UNIT_PATH}, then run "
-                "systemctl daemon-reload. If it belongs to a previous PatchTrack "
-                "installation, remove that installation first."
-            ),
+            "separate directories", False,
+            "the application and configuration directories overlap",
+            remediation="Use two separate directories.",
         ))
-    else:
+    if paths_overlap(cfg.data_dir, cfg.install_dir):
         checks.append(Check(
-            "systemd service", True, f"{SYSTEMD_UNIT_PATH} is available"
+            "data directory", False,
+            "the data directory must not overlap the application directory",
+            remediation="Keep reports and backups outside the release tree.",
         ))
-    problem = validate_install_path(str(cfg.install_dir), "install directory")
-    if problem:
+    for label, path in (
+        ("wheelhouse", cfg.wheelhouse),
+        ("offline RPM directory", cfg.rpm_dir),
+    ):
+        if path and paths_overlap(path, cfg.install_dir):
+            checks.append(Check(
+                label, False,
+                f"the {label} must not overlap the install directory",
+            ))
+    return checks
+
+
+LOCAL_RPM_REQUIREMENTS = (
+    ("Python 3.12", r"^python3\.12-"),
+    ("pip for Python 3.12", r"^python3\.12-pip-"),
+    ("PostgreSQL server", r"^postgresql-server-"),
+    ("PostgreSQL client", r"^postgresql-\d"),
+    ("PostgreSQL contrib", r"^postgresql-contrib-"),
+    ("timezone data", r"^tzdata-"),
+    ("CA certificates", r"^ca-certificates-"),
+)
+
+BASE_PACKAGES = (
+    "tzdata",
+    "ca-certificates",
+)
+
+
+def local_rpm_checks(cfg: "Config") -> List[Check]:
+    """Verify a self-contained RPM directory without touching any repository."""
+    if cfg.rpm_dir is None:
+        return []
+    if not cfg.rpm_dir.is_dir():
+        return [Check(
+            "offline RPM directory", False, f"{cfg.rpm_dir} is not a directory",
+            remediation="Copy the rpms/ directory from the offline bundle here.",
+        )]
+    names = sorted(path.name for path in cfg.rpm_dir.glob("*.rpm"))
+    checks = [Check(
+        "offline RPM directory", bool(names),
+        f"{len(names)} RPM(s) in {cfg.rpm_dir}" if names
+        else f"no .rpm files in {cfg.rpm_dir}",
+        remediation="Copy the rpms/ directory from the offline bundle here.",
+    )]
+    for label, pattern in LOCAL_RPM_REQUIREMENTS:
+        present = any(re.search(pattern, name) for name in names)
         checks.append(Check(
-            "install path", False, problem,
+            f"offline RPM: {label}", present,
+            "present" if present else f"no RPM matching {pattern}",
             remediation=(
-                "Use an absolute path outside the source tree and system "
-                "directories, such as /opt/patchtrack."
-            ),
-        ))
-    problem = validate_install_path(str(cfg.config_dir), "configuration directory")
-    if problem:
-        checks.append(Check(
-            "configuration path", False, problem,
-            remediation=(
-                "Use an absolute path outside the source tree and system "
-                "directories, such as /etc/patchtrack."
-            ),
-        ))
-    if cfg.config_dir == cfg.install_dir:
-        checks.append(Check(
-            "path separation", False,
-            "configuration and install directories must differ",
-            remediation=(
-                "Set PATCHTRACK_INSTALL_DIR and PATCHTRACK_INSTALL_CONFIG_DIR "
-                "to different directories."
-            ),
-        ))
-    elif paths_overlap(cfg.install_dir, cfg.config_dir):
-        checks.append(Check(
-            "path separation", False,
-            "configuration and install directories must not contain each other",
-            remediation=(
-                "Move the configuration directory outside the application "
-                "directory (or vice versa) so the two trees are separate."
+                "Rebuild the bundle with scripts/build-offline-bundle.sh; it "
+                "downloads this package and its dependencies."
             ),
         ))
     return checks
 
 
-def compose_project_present(runtime: str) -> Tuple[bool, str]:
-    """Check for containers or volumes already owned by the compose project."""
+def dnf_repository_check(cfg: "Config") -> Check:
+    """Best-effort check that the configured dnf source can supply the RPMs."""
     try:
-        if runtime == "docker":
-            containers = run_command(
-                ["docker", "ps", "-a", "--filter", "label=com.docker.compose.project=patchtrack",
-                 "--format", "{{.ID}}"], capture=True, check=True
-            ).stdout.strip()
-            volumes = run_command(
-                ["docker", "volume", "ls", "--filter", "label=com.docker.compose.project=patchtrack",
-                 "--format", "{{.Name}}"], capture=True, check=True
-            ).stdout.strip()
-        else:
-            containers = run_command(
-                ["podman", "ps", "-a", "--filter", "label=com.docker.compose.project=patchtrack",
-                 "--format", "{{.ID}}"], capture=True, check=True
-            ).stdout.strip()
-            volumes = run_command(
-                ["podman", "volume", "ls", "--filter", "label=com.docker.compose.project=patchtrack",
-                 "--format", "{{.Name}}"], capture=True, check=True
-            ).stdout.strip()
-        if containers or volumes:
-            return True, "existing PatchTrack compose containers or volumes were found"
-    except InstallerError:
-        return False, "could not inspect the container runtime"
-    return False, "no existing PatchTrack compose project"
-
-
-def network_reachable(url: str, proxy_url: str = "") -> bool:
-    request = urllib.request.Request(url, method="GET", headers={"User-Agent": "PatchTrack-installer"})
-    handlers = []
-    if proxy_url:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    opener = urllib.request.build_opener(*handlers)
-    try:
-        with opener.open(request, timeout=8) as response:
-            response.read(1)
-            return True
-    except urllib.error.HTTPError as exc:
-        # Registry endpoints commonly answer 401/403 to an unauthenticated
-        # request. That still proves the endpoint is reachable.
-        return exc.code in (401, 403)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
-
-
-def proxy_reachable(proxy_url: str) -> Tuple[bool, str]:
-    """Check that the proxy accepts a TCP connection."""
-    try:
-        parts = urllib.parse.urlsplit(proxy_url)
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-    except ValueError:
-        return False, "the proxy URL is invalid"
-    host = parts.hostname
-    if not host:
-        return False, "the proxy URL has no host"
-    try:
-        with socket.create_connection((host, port), timeout=5):
-            return True, f"{host}:{port} accepts connections"
-    except OSError as exc:
-        return False, f"cannot connect to {host}:{port}: {exc}"
-
-
-def collect_preflight(cfg: Config, runtime: RuntimeInfo, plan: RuntimePlan) -> List[Check]:
-    checks: List[Check] = []
-
-    checks.append(Check(
-        "root privileges",
-        os.geteuid() == 0,
-        "running as root" if os.geteuid() == 0 else "rerun with sudo",
+        result = subprocess.run(
+            [
+                "dnf", "-q", "list", "--available",
+                "python3.12", "postgresql-server", "postgresql",
+                "postgresql-contrib",
+            ],
+            capture_output=True, text=True, check=False, timeout=90,
+            env=command_environment(cfg),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return Check(
+            "offline RPM source", False, f"dnf could not be queried: {exc}",
+            required=False, warning=True,
+            remediation=(
+                "Configure the Satellite or local dnf repositories, or pass "
+                "--rpm-dir with the bundle's rpms/ directory."
+            ),
+        )
+    ok = result.returncode == 0 and bool(result.stdout.strip())
+    return Check(
+        "offline RPM source", ok,
+        "the configured dnf source lists the required packages" if ok
+        else "the configured dnf source did not list the required packages",
+        required=False, warning=not ok,
         remediation=(
-            "Rerun the installer with sudo: root is required to create the "
-            "service account, directories and service."
+            "Configure the Satellite or local dnf repositories, or pass "
+            "--rpm-dir with the bundle's rpms/ directory."
         ),
-    ))
+    )
+
+
+def unit_paths() -> Dict[str, Path]:
+    return {name: SYSTEMD_DIR / name for name in SYSTEMD_UNIT_NAMES}
+
+
+def collect_preflight(cfg: "Config") -> List[Check]:
+    checks: List[Check] = [Check(
+        "root privileges", os.geteuid() == 0,
+        "running as root" if os.geteuid() == 0 else "rerun with sudo",
+        remediation="Run the installer with sudo.",
+    )]
 
     release = os_release()
-    os_id = release.get("ID", "unknown")
-    version_id = release.get("VERSION_ID", "unknown")
-    supported = os_id in ("rhel", "rocky") and version_id.split(".")[0] == "9"
-    if cfg.allow_unsupported_os:
-        supported = True
+    distro = release.get("ID", "")
+    version = release.get("VERSION_ID", "")
+    supported = (
+        distro in ("rhel", "rocky", "almalinux", "centos")
+        and version.startswith("9")
+    )
     checks.append(Check(
-        "operating system",
-        supported,
-        f"{release.get('PRETTY_NAME', os_id)} ({version_id})"
-        + ("" if supported else " — this installer targets RHEL 9 / Rocky 9"),
+        "operating system", supported or cfg.allow_unsupported_os,
+        f"{release.get('PRETTY_NAME', 'unknown')} "
+        + ("is supported" if supported else "is not RHEL/Rocky 9"),
         remediation=(
-            "Install on RHEL 9 or Rocky Linux 9. Use --allow-unsupported-os "
-            "only for a documented exception."
+            "Install on RHEL 9 or Rocky 9, or pass --allow-unsupported-os "
+            "after reviewing the differences."
         ),
     ))
-
     machine = os.uname().machine
     checks.append(Check(
-        "architecture",
-        machine in ("x86_64", "aarch64") or cfg.allow_unsupported_os,
+        "architecture", machine in ("x86_64", "aarch64"),
         machine,
-        remediation=(
-            "Run on an x86_64 or aarch64 host. Use --allow-unsupported-os only "
-            "for a documented exception."
-        ),
+        remediation="Use an x86_64 or aarch64 host.",
+    ))
+    checks.append(Check(
+        "systemd", command_exists("systemctl") and Path("/run/systemd/system").is_dir(),
+        "systemctl is available" if command_exists("systemctl") else "systemctl is missing",
+        remediation="Boot the host with systemd; PatchTrack is managed by systemd units.",
+    ))
+    checks.append(Check(
+        "dnf", command_exists("dnf"),
+        "dnf is available" if command_exists("dnf") else "dnf is missing",
+        remediation="Use a RHEL/Rocky host with dnf, or install the dependencies manually.",
     ))
 
-    cores = os.cpu_count() or 1
+    python = find_python()
+    postgres_missing = not (
+        command_exists("psql") and command_exists("pg_dump") and command_exists("pg_restore")
+    )
     checks.append(Check(
-        "CPU", cores >= cfg.min_cpu, f"{cores} vCPU (minimum {cfg.min_cpu})",
-        remediation=f"Allocate at least {cfg.min_cpu} vCPUs to this host.",
+        "Python 3.10+", python is not None or command_exists("dnf"),
+        python or "will be installed with dnf" if python is None else python,
+        remediation="Install python3.12, or allow dnf to install it.",
+    ))
+    checks.append(Check(
+        "PostgreSQL client and server",
+        not postgres_missing or command_exists("dnf"),
+        "psql, pg_dump and pg_restore are installed"
+        if not postgres_missing else "will be installed with dnf",
+        remediation="Install postgresql-server and postgresql from the distribution.",
+    ))
+    checks.append(Check(
+        "PostgreSQL data directory", True,
+        str(PGDATA) if PGDATA.exists() else "will be initialised by the installer",
+        required=False,
+    ))
+
+    for label, port in (("gateway", cfg.gateway_port), *BACKEND_PORTS.items()):
+        bind = cfg.bind_address if label == "gateway" else "127.0.0.1"
+        ok, detail = port_available(bind, port)
+        checks.append(Check(
+            f"{label} port", ok, detail,
+            remediation="Stop the process using the port, or choose another gateway port.",
+        ))
+
+    checks.extend(target_path_checks(cfg))
+
+    existing_units: List[str] = []
+    for name, path in unit_paths().items():
+        if path.exists() or path.is_symlink():
+            try:
+                text = path.read_text()
+            except OSError:
+                text = ""
+            if SYSTEMD_UNIT_MARKER not in text:
+                existing_units.append(str(path))
+            else:
+                existing_units.append(str(path))
+    checks.append(Check(
+        "systemd unit files", not existing_units,
+        "no PatchTrack unit files are installed"
+        if not existing_units else "already present: " + ", ".join(existing_units),
+        remediation=(
+            "Uninstall the existing PatchTrack deployment first, or inspect "
+            "the units and remove them deliberately."
+        ),
     ))
 
     memory = memory_bytes()
+    required_memory = cfg.min_memory_gb * 1024 ** 3
     checks.append(Check(
-        "memory",
-        memory >= cfg.min_memory_gb * 1024 ** 3,
-        f"{memory / 1024 ** 3:.1f} GiB (minimum {cfg.min_memory_gb} GiB)",
-        remediation=(
-            f"Allocate at least {cfg.min_memory_gb} GiB of memory, or set "
-            "PATCHTRACK_INSTALL_MIN_MEMORY_GB to a lower accepted value if the "
-            "deployment is sized for it."
-        ),
+        "memory", memory >= required_memory,
+        f"{memory / 1024 ** 3:.1f} GiB" if memory else "unknown",
+        remediation=f"Allocate at least {cfg.min_memory_gb} GiB.",
+    ))
+    disk = free_bytes(cfg.install_dir)
+    required_disk = cfg.min_disk_gb * 1024 ** 3
+    checks.append(Check(
+        "free disk space", disk >= required_disk,
+        f"{disk / 1024 ** 3:.1f} GiB free at {nearest_existing(cfg.install_dir)}",
+        remediation=f"Free at least {cfg.min_disk_gb} GiB.",
     ))
 
     enforcing = selinux_enforcing()
     if enforcing is None:
-        selinux_ok = cfg.allow_unsupported_os
-        selinux_detail = "SELinux status could not be read"
-        selinux_fix = (
-            "Ensure SELinux is enabled in the kernel and /sys/fs/selinux is "
-            "mounted; investigate the host before installing."
-        )
-    elif enforcing:
-        selinux_ok = True
-        selinux_detail = "enforcing"
-        selinux_fix = ""
+        checks.append(Check(
+            "SELinux", True, "SELinux tools are not installed", required=False,
+        ))
     else:
-        selinux_ok = cfg.allow_permissive
-        selinux_detail = "not enforcing; use --allow-permissive only for a documented exception"
-        selinux_fix = (
-            "Set SELinux to enforcing in /etc/selinux/config and reboot. Use "
-            "--allow-permissive only for a documented exception."
+        checks.append(Check(
+            "SELinux", enforcing or cfg.allow_permissive,
+            "enforcing" if enforcing else "not enforcing",
+            remediation=(
+                "Set SELinux to enforcing, or pass --allow-permissive for a "
+                "documented exception."
+            ),
+        ))
+
+    if command_exists("psql") and cfg.database_url:
+        result = subprocess.run(
+            ["psql", cfg.database_url.replace("postgresql+psycopg://", "postgresql://", 1),
+             "-X", "-q", "-c", "SELECT 1"],
+            capture_output=True, text=True, check=False, timeout=15,
         )
-    checks.append(Check("SELinux", selinux_ok, selinux_detail, remediation=selinux_fix))
-
-    disk_gb = cfg.min_disk_gb * 1024 ** 3
-    for label, path in (
-        ("disk for application", cfg.install_dir),
-        ("disk for configuration", cfg.config_dir),
-        ("disk for container data", Path("/var/lib")),
-    ):
-        available = free_bytes(path)
         checks.append(Check(
-            label,
-            available >= disk_gb,
-            f"{available / 1024 ** 3:.1f} GiB free on the filesystem for {path} "
-            f"(minimum {cfg.min_disk_gb} GiB)",
-            remediation=(
-                f"Free at least {cfg.min_disk_gb} GiB on the filesystem holding "
-                f"{path}, move that path to a larger filesystem, or set "
-                "PATCHTRACK_INSTALL_MIN_DISK_GB to a lower accepted value if the "
-                "deployment is sized for it."
-            ),
+            "database connection", result.returncode == 0,
+            "the supplied database URL answered"
+            if result.returncode == 0
+            else (result.stderr or result.stdout or "connection failed").strip().splitlines()[-1],
+            remediation="Check the database URL, network access and server certificate.",
+        ))
+    elif cfg.database_url:
+        checks.append(Check(
+            "database connection", True,
+            "psql is not installed yet; the connection is checked after package installation",
+            required=False,
         ))
 
-    required_commands = ["useradd", "groupadd", "systemctl"]
-    if plan.install_packages:
-        required_commands.append("dnf")
-    if plan.runtime == "docker":
-        required_commands.append("systemctl")
-    command_packages = {
-        "useradd": "shadow-utils",
-        "groupadd": "shadow-utils",
-        "systemctl": "systemd",
-        "dnf": "dnf",
-    }
-    for command in sorted(set(required_commands)):
-        package = command_packages.get(command, command)
-        checks.append(Check(
-            f"command {command}", command_exists(command),
-            "found" if command_exists(command) else f"{command} is required",
-            remediation=(
-                f"Install the {package} package with dnf, or ensure {command} "
-                "is present on PATH before rerunning."
-            ),
-        ))
-
-    if plan.install_packages:
-        checks.append(Check(
-            "package manager",
-            command_exists("dnf"),
-            "dnf is available" if command_exists("dnf") else "dnf is required to install the runtime",
-            remediation=(
-                "Install dnf on the host, or install Docker/Podman yourself and "
-                "rerun the installer."
-            ),
-        ))
-
-    ready = runtime.docker_ready if plan.runtime == "docker" else runtime.podman_ready
-    if plan.install_packages:
-        runtime_detail = f"{plan.label}; dnf will install it"
-        runtime_ok = command_exists("dnf")
-        runtime_fix = (
-            "Install dnf so the installer can install Docker Engine with "
-            "Compose v2, or preinstall a supported runtime."
-        )
-    elif ready:
-        version = runtime.docker_version if plan.runtime == "docker" else runtime.podman_version
-        runtime_detail = f"{plan.label} {version or ''}".strip()
-        runtime_ok = True
-        runtime_fix = ""
-    else:
-        runtime_detail = f"{plan.label} is incomplete"
-        runtime_ok = False
-        runtime_fix = (
-            "Install Docker Engine with the Compose v2 plugin, or Podman with "
-            "podman-compose, then rerun. Use --runtime podman to select Podman "
-            "explicitly."
-        )
-    checks.append(Check(
-        "container runtime", runtime_ok, runtime_detail, remediation=runtime_fix
-    ))
-
-    free, detail = port_available(cfg.bind_address, cfg.gateway_port)
-    checks.append(Check(
-        "gateway port",
-        free,
-        f"{cfg.bind_address}:{cfg.gateway_port} is {detail}",
-        remediation=(
-            f"Stop the process using {cfg.bind_address}:{cfg.gateway_port}, or "
-            "choose another port with PATCHTRACK_INSTALL_GATEWAY_PORT."
-        ),
-    ))
-
-    checks.extend(target_path_checks(cfg))
-
-    if ready:
-        present, detail = compose_project_present(plan.runtime)
-        checks.append(Check(
-            "existing compose project", not present, detail,
-            remediation=(
-                "Use upgrade.sh to update the existing installation, or remove "
-                "the old PatchTrack compose project and volumes after confirming "
-                "they are no longer needed."
-            ),
-        ))
-
-    if cfg.airgap:
-        checks.extend(bundle_preflight_checks(cfg, plan, ready))
-        if cfg.proxy_url:
+    if cfg.offline:
+        checks.append(Check("offline mode", True, "network checks skipped"))
+        if not cfg.wheelhouse:
             checks.append(Check(
-                "proxy in air-gap mode",
-                True,
-                "configured, but no registry or package download is expected",
-                required=False,
-                warning=True,
+                "wheelhouse", False,
+                "--offline needs --wheelhouse with the Python wheels",
                 remediation=(
-                    "No action is needed: air-gap mode does not use the proxy. "
-                    "Unset PATCHTRACK_INSTALL_PROXY if it is not required."
+                    "Build the bundle with scripts/build-offline-bundle.sh, or "
+                    "copy its wheels/ directory here."
                 ),
             ))
-        return checks
+        else:
+            checks.append(Check(
+                "wheelhouse", cfg.wheelhouse.is_dir() and any(cfg.wheelhouse.glob("*.whl")),
+                str(cfg.wheelhouse),
+                remediation=(
+                    "Copy the wheels/ directory from the offline bundle here. "
+                    "Satellite supplies RPMs, not Python wheels."
+                ),
+            ))
+        checks.extend(local_rpm_checks(cfg))
+        if cfg.rpm_dir is None:
+            checks.append(dnf_repository_check(cfg))
+    else:
+        for label, url in (
+            ("Python package index", "https://pypi.org/simple/"),
+            ("distribution package repositories", "https://cdn.redhat.com/"),
+        ):
+            reachable = network_reachable(url, cfg.proxy_url)
+            checks.append(Check(
+                label, reachable, "reachable" if reachable else "not reachable",
+                required=False, warning=not reachable,
+                remediation=(
+                    "Use --offline with --wheelhouse and a configured local dnf "
+                    "repository, or arrange HTTPS access (and a proxy if needed)."
+                ),
+            ))
 
-    if cfg.proxy_url:
-        reachable, detail = proxy_reachable(cfg.proxy_url)
-        checks.append(Check(
-            "HTTP proxy", reachable, f"{display_proxy(cfg.proxy_url)}: {detail}",
-            remediation=(
-                "Check the proxy address, credentials and firewall, then correct "
-                "PATCHTRACK_INSTALL_PROXY; unset it to use direct access."
-            ),
-        ))
-        checks.append(Check(
-            "proxy bypass list",
-            validate_no_proxy(cfg.no_proxy) is None,
-            cfg.no_proxy or "empty (all destinations use the proxy)",
-            required=False,
-            remediation=(
-                "Use a comma-separated list of host names or domains without "
-                "schemes or spaces, for example "
-                "'localhost,127.0.0.1,.internal'."
-            ),
-        ))
-
-    network_checks = [
-        ("container image registry", "https://registry-1.docker.io/v2/"),
-        ("base image registry", "https://registry.access.redhat.com/v2/"),
-        ("Python package index", "https://pypi.org/simple/"),
-    ]
-    if plan.install_packages:
-        network_checks.append(("Docker package repository", "https://download.docker.com/linux/"))
-    network_fixes = {
-        "container image registry": (
-            "Allow HTTPS to https://registry-1.docker.io (set "
-            "PATCHTRACK_INSTALL_PROXY if access is through a proxy), or preload "
-            "the PostgreSQL image from a verified air-gap bundle."
-        ),
-        "base image registry": (
-            "Allow HTTPS to https://registry.access.redhat.com (set "
-            "PATCHTRACK_INSTALL_PROXY if access is through a proxy), or include "
-            "the pinned base image in a verified air-gap bundle."
-        ),
-        "Python package index": (
-            "Allow HTTPS to https://pypi.org (set PATCHTRACK_INSTALL_PROXY if "
-            "access is through a proxy), or include the patchtrack-wheels "
-            "directory in a verified air-gap bundle."
-        ),
-        "Docker package repository": (
-            "Allow HTTPS to https://download.docker.com or configure a local "
-            "dnf mirror; alternatively preinstall Docker or Podman and rerun. "
-            "On an air-gapped host, enable a local repository containing the "
-            "runtime packages."
-        ),
-    }
-    route = " through the proxy" if cfg.proxy_url else ""
-    for label, url in network_checks:
-        reachable = network_reachable(url, cfg.proxy_url)
-        checks.append(Check(
-            label,
-            True,
-            f"reachable{route}" if reachable else
-            f"not reachable{route} right now; the build may fail unless images and "
-            "packages are mirrored or cached",
-            required=False,
-            warning=not reachable,
-            remediation=network_fixes[label],
-        ))
+    if command_exists("firewall-cmd"):
+        active = subprocess.run(
+            ["firewall-cmd", "--state"], capture_output=True, text=True, check=False
+        ).stdout.strip() == "running"
+        if active:
+            opened = subprocess.run(
+                ["firewall-cmd", "--query-port", f"{cfg.gateway_port}/tcp"],
+                capture_output=True, text=True, check=False,
+            ).returncode == 0
+            checks.append(Check(
+                "firewall", opened or cfg.bind_address == "127.0.0.1",
+                f"port {cfg.gateway_port}/tcp "
+                + ("is open" if opened else "is not open"),
+                required=False, warning=not opened and cfg.bind_address != "127.0.0.1",
+                remediation=(
+                    f"Open it with: firewall-cmd --permanent --add-port="
+                    f"{cfg.gateway_port}/tcp && firewall-cmd --reload"
+                ),
+            ))
     return checks
+
+
+def network_reachable(url: str, proxy_url: str = "") -> bool:
+    if not url:
+        return False
+    handlers = [urllib.request.ProxyHandler({})]
+    if proxy_url:
+        handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})]
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(url, method="HEAD")
+    try:
+        with opener.open(request, timeout=5):
+            return True
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
 
 
 def print_checks(checks: Iterable[Check]) -> Tuple[int, int]:
     failures = 0
     warnings = 0
     for check in checks:
-        if not check.ok:
-            failures += 1
-            tag = colour("FAIL", "1;31")
+        if check.ok and not check.warning:
+            marker = colour("OK", "1;32")
         elif check.warning:
+            marker = colour("WARN", "1;33")
             warnings += 1
-            tag = colour("WARN", "1;33")
         else:
-            tag = colour(" OK ", "1;32")
-        print(f"    [{tag}] {check.name}: {check.detail}")
-        if not check.ok or check.warning:
-            fix = check.remediation or (
-                "Review the detail above, correct the host configuration, and "
-                "rerun --check."
-            )
-            label = colour(
-                "how to fix", "1;33" if check.warning else "1;31"
-            )
-            print(f"        {label}: {fix}")
+            marker = colour("FAIL", "1;31")
+            if check.required:
+                failures += 1
+            else:
+                warnings += 1
+        print(f"  [{marker}] {check.name}: {check.detail}")
+        if not check.ok and check.remediation:
+            print(f"          how to fix: {check.remediation}")
+        elif check.warning and check.remediation:
+            print(f"          note: {check.remediation}")
     return failures, warnings
 
 
-# --------------------------------------------------------------------- actions
+def display_proxy(value: str) -> str:
+    if not value:
+        return "direct access"
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.username:
+        netloc = parsed.hostname or ""
+        if parsed.port:
+            netloc += f":{parsed.port}"
+        return f"{parsed.scheme}://***@{netloc}"
+    return value
+
+
+def proxy_environment(cfg: "Config") -> Optional[dict]:
+    if not cfg.proxy_url:
+        return None
+    environment = dict(os.environ)
+    environment.update({
+        "HTTP_PROXY": cfg.proxy_url,
+        "HTTPS_PROXY": cfg.proxy_url,
+        "http_proxy": cfg.proxy_url,
+        "https_proxy": cfg.proxy_url,
+        "NO_PROXY": cfg.no_proxy,
+        "no_proxy": cfg.no_proxy,
+    })
+    return environment
+
+
+def command_environment(cfg: "Config") -> Optional[dict]:
+    return proxy_environment(cfg)
+
+
+# --------------------------------------------------------------------- input
+
+def _ask(label: str, default: str, validator: Callable[[str], Optional[str]]) -> str:
+    while True:
+        try:
+            raw = input(f"    {label} [{default}]: ").strip()
+        except EOFError as exc:
+            raise UserCancelled("no input available; rerun with --yes") from exc
+        value = raw or default
+        problem = validator(value)
+        if problem is None:
+            return value
+        error(problem)
+
+
+def _ask_yes_no(label: str, default: bool = True) -> bool:
+    marker = "Y/n" if default else "y/N"
+    while True:
+        try:
+            raw = input(f"    {label} [{marker}]: ").strip().lower()
+        except EOFError as exc:
+            raise UserCancelled("no input available; rerun with --yes") from exc
+        if not raw:
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        error("please answer yes or no")
+
+
+def _ask_password() -> str:
+    while True:
+        try:
+            first = getpass.getpass("    Administrator password: ")
+            second = getpass.getpass("    Repeat the password: ")
+        except EOFError as exc:
+            raise UserCancelled("no input available; set PATCHTRACK_INSTALL_ADMIN_PASSWORD") from exc
+        if first != second:
+            error("the passwords do not match")
+            continue
+        if len(first) < MIN_PASSWORD:
+            error(f"use at least {MIN_PASSWORD} characters")
+            continue
+        return first
+
+
+def detected_ip() -> Optional[str]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def default_hostname() -> str:
+    return socket.getfqdn() or socket.gethostname()
+
+
+# -------------------------------------------------------------------- config
+
+@dataclass
+class Config:
+    install_dir: Path = DEFAULT_INSTALL_DIR
+    config_dir: Path = DEFAULT_CONFIG_DIR
+    data_dir: Path = DEFAULT_DATA_DIR
+    venv_dir: Path = DEFAULT_VENV_DIR
+    service_user: str = DEFAULT_SERVICE_USER
+    bind_address: str = DEFAULT_BIND
+    gateway_port: int = DEFAULT_GATEWAY_PORT
+    tls_hostname: str = ""
+    proxy_url: str = ""
+    no_proxy: str = DEFAULT_NO_PROXY
+    version: str = DEFAULT_VERSION
+    admin_username: str = "admin"
+    admin_display_name: str = "PatchTrack Administrator"
+    admin_email: str = ""
+    admin_password: str = ""
+    create_admin: bool = False
+    sample_data: bool = False
+    sample_assets: int = SAMPLE_DATA_ASSETS
+    sample_years: int = SAMPLE_DATA_YEARS
+    database_url: str = ""
+    db_name: str = DEFAULT_DB_NAME
+    db_role: str = DEFAULT_DB_ROLE
+    db_password: str = ""
+    offline: bool = False
+    wheelhouse: Optional[Path] = None
+    rpm_dir: Optional[Path] = None
+    allow_permissive: bool = False
+    allow_unsupported_os: bool = False
+    min_disk_gb: int = 10
+    min_memory_gb: int = 4
+
+    @property
+    def secrets_dir(self) -> Path:
+        return self.config_dir / "secrets"
+
+    @property
+    def ports_dir(self) -> Path:
+        return self.config_dir / "ports"
+
+    @property
+    def env_file(self) -> Path:
+        return self.config_dir / ".env"
+
+    @property
+    def probe_host(self) -> str:
+        return "127.0.0.1" if self.bind_address in ("0.0.0.0", "::") else self.bind_address
+
+    @property
+    def base_url(self) -> str:
+        return f"https://{self.probe_host}:{self.gateway_port}"
+
+    @property
+    def public_url(self) -> str:
+        return f"https://{self.tls_hostname or default_hostname()}:{self.gateway_port}"
+
+    def database_url_value(self) -> str:
+        if self.database_url:
+            return self.database_url
+        return (
+            "postgresql+psycopg://"
+            f"{self.db_role}:{self.db_password}@127.0.0.1:5432/{self.db_name}"
+            "?sslmode=prefer"
+        )
+
+
+def config_from_env(args: argparse.Namespace) -> Config:
+    def env(name: str, default: str) -> str:
+        return os.environ.get(name, default)
+
+    cfg = Config()
+    cfg.install_dir = clean_path(env("PATCHTRACK_INSTALL_DIR", str(cfg.install_dir)))
+    cfg.config_dir = clean_path(env("PATCHTRACK_INSTALL_CONFIG_DIR", str(cfg.config_dir)))
+    cfg.data_dir = clean_path(env("PATCHTRACK_INSTALL_DATA_DIR", str(cfg.data_dir)))
+    cfg.venv_dir = clean_path(env("PATCHTRACK_INSTALL_VENV_DIR", str(cfg.venv_dir)))
+    cfg.service_user = env("PATCHTRACK_INSTALL_SERVICE_USER", cfg.service_user)
+    cfg.bind_address = env("PATCHTRACK_INSTALL_BIND_ADDRESS", cfg.bind_address)
+    try:
+        cfg.gateway_port = int(env("PATCHTRACK_INSTALL_GATEWAY_PORT", str(cfg.gateway_port)), 10)
+    except ValueError:
+        cfg.gateway_port = -1
+    cfg.tls_hostname = env("PATCHTRACK_INSTALL_TLS_HOSTNAME", cfg.tls_hostname)
+    cfg.proxy_url = env("PATCHTRACK_INSTALL_PROXY", cfg.proxy_url)
+    cfg.no_proxy = env("PATCHTRACK_INSTALL_NO_PROXY", cfg.no_proxy)
+    cfg.database_url = env("PATCHTRACK_INSTALL_DATABASE_URL", cfg.database_url)
+    cfg.db_name = env("PATCHTRACK_INSTALL_DB_NAME", cfg.db_name)
+    cfg.db_role = env("PATCHTRACK_INSTALL_DB_ROLE", cfg.db_role)
+    cfg.offline = bool(args.offline) or env_bool("PATCHTRACK_INSTALL_OFFLINE")
+    wheelhouse = args.wheelhouse or os.environ.get("PATCHTRACK_INSTALL_WHEELHOUSE", "")
+    if wheelhouse:
+        cfg.wheelhouse = clean_path(wheelhouse)
+        cfg.offline = True
+    rpm_dir = args.rpm_dir or os.environ.get("PATCHTRACK_INSTALL_RPM_DIR", "")
+    if rpm_dir:
+        cfg.rpm_dir = clean_path(rpm_dir)
+        cfg.offline = True
+    cfg.admin_username = env("PATCHTRACK_INSTALL_ADMIN_USERNAME", cfg.admin_username)
+    cfg.admin_display_name = env(
+        "PATCHTRACK_INSTALL_ADMIN_DISPLAY_NAME", cfg.admin_display_name
+    )
+    cfg.admin_email = env("PATCHTRACK_INSTALL_ADMIN_EMAIL", cfg.admin_email)
+    cfg.admin_password = os.environ.get("PATCHTRACK_INSTALL_ADMIN_PASSWORD", "")
+    cfg.sample_data = bool(
+        args.sample_data
+        or args.sample_assets is not None
+        or args.sample_years is not None
+    ) or env_bool("PATCHTRACK_INSTALL_SAMPLE_DATA")
+    if args.sample_assets is not None:
+        cfg.sample_assets = args.sample_assets
+    if args.sample_years is not None:
+        cfg.sample_years = args.sample_years
+    for name, attribute in (
+        ("PATCHTRACK_INSTALL_SAMPLE_ASSETS", "sample_assets"),
+        ("PATCHTRACK_INSTALL_SAMPLE_YEARS", "sample_years"),
+    ):
+        value = os.environ.get(name)
+        if value is not None:
+            try:
+                setattr(cfg, attribute, int(value, 10))
+            except ValueError:
+                setattr(cfg, attribute, -1)
+    try:
+        cfg.min_disk_gb = int(env("PATCHTRACK_INSTALL_MIN_DISK_GB", str(cfg.min_disk_gb)))
+        cfg.min_memory_gb = int(env("PATCHTRACK_INSTALL_MIN_MEMORY_GB", str(cfg.min_memory_gb)))
+    except ValueError:
+        cfg.min_disk_gb = -1
+        cfg.min_memory_gb = -1
+    cfg.allow_permissive = args.allow_permissive
+    cfg.allow_unsupported_os = args.allow_unsupported_os
+    cfg.create_admin = bool(cfg.admin_password)
+    return cfg
+
+
+def prompt_config(cfg: Config) -> None:
+    print()
+    print(colour("PatchTrack guided installation (native)", "1;1"))
+    print("    Press Enter to accept a value shown in brackets.")
+    cfg.install_dir = clean_path(_ask(
+        "Application directory", str(cfg.install_dir), validate_install_path
+    ))
+    cfg.config_dir = clean_path(_ask(
+        "Configuration directory", str(cfg.config_dir),
+        lambda value: validate_install_path(value, "configuration directory"),
+    ))
+    cfg.data_dir = clean_path(_ask(
+        "Data directory (reports, backups, TLS)", str(cfg.data_dir),
+        lambda value: validate_install_path(value, "data directory"),
+    ))
+    cfg.venv_dir = clean_path(_ask(
+        "Virtualenv directory", str(cfg.venv_dir),
+        lambda value: validate_install_path(value, "virtualenv directory"),
+    ))
+    cfg.service_user = _ask("Service account", cfg.service_user, validate_service_user)
+    cfg.bind_address = _ask(
+        "Address to publish the gateway on (0.0.0.0 = all interfaces)",
+        cfg.bind_address, validate_bind,
+    )
+    cfg.gateway_port = int(_ask(
+        "HTTPS gateway port", str(cfg.gateway_port), validate_port
+    ))
+    cfg.tls_hostname = _ask(
+        "Hostname or IP for the generated certificate",
+        cfg.tls_hostname or default_hostname(), validate_hostname,
+    )
+    cfg.database_url = _ask(
+        "External database URL (blank to create a local PostgreSQL database)",
+        cfg.database_url, validate_database_url,
+    )
+    if not cfg.database_url:
+        cfg.db_name = _ask(
+            "Database name", cfg.db_name,
+            lambda value: validate_identifier(value, "database name"),
+        )
+        cfg.db_role = _ask(
+            "Database role", cfg.db_role,
+            lambda value: validate_identifier(value, "database role"),
+        )
+    cfg.proxy_url = _ask(
+        "HTTP(S) proxy for package downloads (optional, blank for direct access)",
+        cfg.proxy_url, validate_proxy,
+    )
+    if cfg.proxy_url:
+        cfg.no_proxy = _ask(
+            "Hosts that must bypass the proxy", cfg.no_proxy, validate_no_proxy
+        )
+    cfg.admin_username = _ask(
+        "First administrator username", cfg.admin_username, validate_admin_username
+    )
+    cfg.admin_display_name = _ask(
+        "Administrator display name", cfg.admin_display_name, lambda value: None
+    )
+    cfg.admin_email = _ask(
+        "Administrator email (optional)", cfg.admin_email, validate_email
+    )
+    if _ask_yes_no("Create the first administrator now?", True):
+        cfg.admin_password = _ask_password()
+        cfg.create_admin = True
+    if _ask_yes_no("Load synthetic sample data?", False):
+        cfg.sample_data = True
+        cfg.sample_assets = int(_ask(
+            "Sample servers", str(cfg.sample_assets), validate_sample_assets
+        ))
+        cfg.sample_years = int(_ask(
+            "Years of synthetic history", str(cfg.sample_years), validate_sample_years
+        ))
+
+
+def validate_config(cfg: Config) -> List[str]:
+    problems: List[str] = []
+    for value, label in (
+        (str(cfg.install_dir), "application directory"),
+        (str(cfg.config_dir), "configuration directory"),
+        (str(cfg.data_dir), "data directory"),
+        (str(cfg.venv_dir), "virtualenv directory"),
+    ):
+        problem = validate_install_path(value, label)
+        if problem:
+            problems.append(problem)
+    problem = validate_bind(cfg.bind_address)
+    if problem:
+        problems.append(problem)
+    problem = validate_port(str(cfg.gateway_port))
+    if problem:
+        problems.append(problem)
+    problem = validate_hostname(cfg.tls_hostname)
+    if problem:
+        problems.append(problem)
+    problem = validate_service_user(cfg.service_user)
+    if problem:
+        problems.append("service account: " + problem)
+    problem = validate_database_url(cfg.database_url)
+    if problem:
+        problems.append(problem)
+    if not cfg.database_url:
+        for value, label in ((cfg.db_name, "database name"), (cfg.db_role, "database role")):
+            problem = validate_identifier(value, label)
+            if problem:
+                problems.append(problem)
+    problem = validate_proxy(cfg.proxy_url)
+    if problem:
+        problems.append(problem)
+    problem = validate_no_proxy(cfg.no_proxy)
+    if problem:
+        problems.append(problem)
+    problem = validate_admin_username(cfg.admin_username)
+    if problem:
+        problems.append(problem)
+    problem = validate_email(cfg.admin_email)
+    if problem:
+        problems.append(problem)
+    if cfg.create_admin and len(cfg.admin_password) < MIN_PASSWORD:
+        problems.append(f"the administrator password must be at least {MIN_PASSWORD} characters")
+    if cfg.sample_data:
+        if not 1 <= cfg.sample_assets <= MAX_SAMPLE_ASSETS:
+            problems.append(f"the sample server count must be between 1 and {MAX_SAMPLE_ASSETS}")
+        if not 1 <= cfg.sample_years <= MAX_SAMPLE_YEARS:
+            problems.append(f"the sample history years must be between 1 and {MAX_SAMPLE_YEARS}")
+    for label, path in (
+        ("wheelhouse", cfg.wheelhouse),
+        ("offline RPM directory", cfg.rpm_dir),
+    ):
+        if path and paths_overlap(path, cfg.install_dir):
+            problems.append(f"the {label} must not overlap the application directory")
+    return problems
+
+
+# --------------------------------------------------------------- rollback
 
 class RollbackAction:
     description = "change"
 
-    def rollback(self) -> None:
+    def rollback(self) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
 
 class CreatedDirectory(RollbackAction):
     def __init__(self, path: Path, description: str = "created directory"):
         self.path = path
-        self.description = f"{description}: {path}"
+        self.description = description
 
     def rollback(self) -> None:
-        remove_tree(self.path)
-
-
-class EmptyOnRollback(RollbackAction):
-    """A directory that existed but was empty before the installer used it."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.description = f"emptied pre-existing directory: {path}"
-
-    def rollback(self) -> None:
-        if not self.path.exists():
-            return
-        for child in self.path.iterdir():
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-
-
-class DirectoryMetadata(RollbackAction):
-    """Restore mode and ownership of a directory that already existed."""
-
-    def __init__(self, path: Path, mode: int, uid: int, gid: int):
-        self.path = path
-        self.mode = mode
-        self.uid = uid
-        self.gid = gid
-        self.description = f"restored metadata on pre-existing directory: {path}"
-
-    def rollback(self) -> None:
-        if not self.path.exists():
-            return
-        os.chmod(self.path, self.mode)
-        os.chown(self.path, self.uid, self.gid)
+        try:
+            self.path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # Not empty: the files it contains have their own rollback action.
+            pass
 
 
 class CreatedPath(RollbackAction):
     def __init__(self, path: Path, description: str = "created file"):
         self.path = path
-        self.description = f"{description}: {path}"
+        self.description = description
 
     def rollback(self) -> None:
         try:
             if self.path.is_symlink() or self.path.is_file():
                 self.path.unlink()
-            elif self.path.exists():
-                remove_tree(self.path)
         except FileNotFoundError:
-            return
+            pass
 
 
 class RemoveTree(RollbackAction):
     def __init__(self, path: Path, description: str):
         self.path = path
-        self.description = f"{description}: {path}"
+        self.description = description
 
     def rollback(self) -> None:
         remove_tree(self.path)
@@ -1366,109 +1257,505 @@ class CreatedAccount(RollbackAction):
         self.description = f"created {kind}: {name}"
 
     def rollback(self) -> None:
-        if self.kind == "group":
-            try:
+        try:
+            if self.kind == "group":
                 grp.getgrnam(self.name)
-            except KeyError:
-                return
-            result = run_command(["groupdel", self.name], check=False, capture=True)
-            if result.returncode != 0:
-                raise InstallerError(
-                    f"could not remove group {self.name}: {(result.stderr or '').strip()}"
-                )
-        else:
-            result = run_command(["userdel", self.name], check=False, capture=True)
-            if result.returncode != 0 and "does not exist" not in (result.stderr or ""):
-                raise InstallerError(
-                    f"could not remove user {self.name}: {(result.stderr or '').strip()}"
-                )
+                run_command(["groupdel", self.name], check=False, capture=True)
+            else:
+                pwd.getpwnam(self.name)
+                run_command(["userdel", self.name], check=False, capture=True)
+        except KeyError:
+            pass
 
 
-class DockerServiceState(RollbackAction):
-    def __init__(self, active: bool, enabled: bool):
-        self.active = active
-        self.enabled = enabled
-        self.description = (
-            f"docker service state (was active={active}, enabled={enabled})"
-        )
+class ServiceState(RollbackAction):
+    """Restore a systemd unit's active/enabled state."""
 
-    def _state(self, verb: str) -> bool:
-        result = run_command(["systemctl", verb, "docker"], capture=True, check=False)
-        return result.returncode == 0 and result.stdout.strip() in ("active", "enabled")
+    def __init__(self, unit: str, was_active: bool, was_enabled: bool):
+        self.unit = unit
+        self.was_active = was_active
+        self.was_enabled = was_enabled
+        self.description = f"systemd unit {unit} state"
 
     def rollback(self) -> None:
-        if not command_exists("systemctl"):
-            raise InstallerError("systemctl is not available; restore the Docker service state manually")
-        now_active = self._state("is-active")
-        now_enabled = self._state("is-enabled")
-        if now_active and not self.active:
-            result = run_command(["systemctl", "stop", "docker"], check=False, capture=True)
-            if result.returncode != 0:
-                raise InstallerError(
-                    "could not stop Docker: " + (result.stderr or "").strip()
-                )
-        if now_enabled and not self.enabled:
-            result = run_command(["systemctl", "disable", "docker"], check=False, capture=True)
-            if result.returncode != 0:
-                raise InstallerError(
-                    "could not disable Docker: " + (result.stderr or "").strip()
-                )
+        if self.was_active:
+            run_command(["systemctl", "start", self.unit], check=False, capture=True)
+        else:
+            run_command(["systemctl", "stop", self.unit], check=False, capture=True)
+        if self.was_enabled:
+            run_command(["systemctl", "enable", self.unit], check=False, capture=True)
+        else:
+            run_command(["systemctl", "disable", self.unit], check=False, capture=True)
 
 
-def docker_proxy_unit(cfg: Config) -> str:
-    """The systemd drop-in that lets the Docker daemon pull through the proxy."""
-    environment = proxy_environment(cfg)
-    definitions = []
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
-        # '%' starts a systemd specifier even inside a quoted Environment value.
-        value = environment[name].replace("%", "%%")
-        definitions.append(f'"{name}={value}"')
-    return (
-        "[Service]\nEnvironment=" + " ".join(definitions) + "\n"
-        "# Managed by the PatchTrack guided installer; remove with uninstall.sh\n"
-        "# --remove-proxy-config when the host no longer needs this proxy.\n"
+class SystemdUnit(RollbackAction):
+    def __init__(self, path: Path):
+        self.path = path
+        self.description = f"systemd unit: {path}"
+
+    def rollback(self) -> None:
+        if self.path.name == "patchtrack@.service":
+            # The instance units are separate systemd objects; stop them
+            # before the template that defines them is removed.
+            for service in SERVICES:
+                unit = f"patchtrack@{service}.service"
+                run_command(["systemctl", "disable", "--now", unit],
+                            check=False, capture=True)
+        elif self.path.name in ("patchtrack.target", "patchtrack.service"):
+            run_command(["systemctl", "disable", "--now", self.path.name],
+                        check=False, capture=True)
+        else:
+            run_command(["systemctl", "disable", "--now", self.path.name],
+                        check=False, capture=True)
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+        run_command(["systemctl", "daemon-reload"], check=False, capture=True)
+
+
+class DnfTransaction(RollbackAction):
+    def __init__(self, transaction_id: str, packages: Iterable[str]):
+        self.transaction_id = transaction_id
+        self.packages = list(packages)
+        self.description = "installed packages: " + ", ".join(self.packages)
+
+    def rollback(self) -> None:
+        if not self.transaction_id:
+            return
+        run_command(
+            ["dnf", "-y", "history", "undo", self.transaction_id],
+            check=False, capture=True,
+        )
+
+
+class DatabaseObjects(RollbackAction):
+    def __init__(self, cfg: Config, created_role: bool, created_database: bool):
+        self.cfg = cfg
+        self.created_role = created_role
+        self.created_database = created_database
+        self.description = "created local PostgreSQL role and database"
+
+    def _psql(self, sql: str) -> subprocess.CompletedProcess:
+        return run_command(
+            ["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-v",
+             "ON_ERROR_STOP=1", "-c", sql],
+            check=False, capture=True,
+        )
+
+    def rollback(self) -> None:
+        if self.created_database:
+            self._psql(f'DROP DATABASE IF EXISTS "{self.cfg.db_name}"')
+        if self.created_role:
+            self._psql(f'DROP ROLE IF EXISTS "{self.cfg.db_role}"')
+
+
+class PgHbaBlock(RollbackAction):
+    def __init__(self):
+        self.description = "managed pg_hba.conf authentication block"
+
+    def rollback(self) -> None:
+        try:
+            text = PG_HBA.read_text()
+        except OSError:
+            return
+        start = text.find(PG_HBA_MARKER)
+        if start == -1:
+            return
+        end_marker = "# END PATCHTRACK MANAGED"
+        end = text.find(end_marker, start)
+        if end == -1:
+            return
+        end = text.find("\n", end) + 1
+        try:
+            PG_HBA.write_text(text[:start] + text[end:])
+        except OSError:
+            return
+        run_command(
+            ["runuser", "-u", "postgres", "--", "psql", "-X", "-q",
+             "-c", "SELECT pg_reload_conf()"],
+            check=False, capture=True,
+        )
+
+
+def remove_tree(path: Path) -> None:
+    resolved = path.resolve()
+    if resolved in {p.resolve() for p in PROTECTED_PATHS}:
+        raise InstallerError(f"refusing to remove protected path {path}")
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+    if path.is_dir():
+        shutil.rmtree(path)
+
+
+def ensure_group(name: str, actions: List[RollbackAction]) -> int:
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        actions.append(CreatedAccount("group", name))
+        run_command(["groupadd", "-r", name])
+        return grp.getgrnam(name).gr_gid
+
+
+def ensure_user(name: str, group: str, home: Path,
+                actions: List[RollbackAction]) -> Tuple[int, int]:
+    try:
+        entry = pwd.getpwnam(name)
+        return entry.pw_uid, entry.pw_gid
+    except KeyError:
+        actions.append(CreatedAccount("user", name))
+        run_command([
+            "useradd", "-r", "-g", group, "-d", str(home),
+            "-s", "/sbin/nologin", "-c", "PatchTrack service account", name,
+        ])
+        entry = pwd.getpwnam(name)
+        return entry.pw_uid, entry.pw_gid
+
+
+def prepare_directory(path: Path, actions: List[RollbackAction], *,
+                      mode: int, gid: int, label: str) -> None:
+    if path.exists():
+        return
+    actions.append(CreatedDirectory(path, f"created {label}"))
+    path.mkdir(parents=True)
+    os.chmod(path, mode)
+    os.chown(path, 0, gid)
+
+
+def write_file(path: Path, content: str, actions: List[RollbackAction], *,
+               mode: int, gid: int = 0, uid: int = 0,
+               description: str = "created file") -> None:
+    if not path.exists():
+        actions.append(CreatedPath(path, description))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    os.chmod(path, mode)
+    os.chown(path, uid, gid)
+
+
+def write_secret(path: Path, value: str, actions: List[RollbackAction],
+                 uid: int, gid: int) -> None:
+    write_file(
+        path, value + "\n", actions, mode=0o600, uid=uid, gid=gid,
+        description=f"created secret {path.name}",
     )
 
 
-def compose_service_unit(install_dir: Path, runtime: str) -> str:
-    """The single systemd service that owns the Compose stack.
+def latest_dnf_transaction() -> Optional[str]:
+    result = run_command(
+        ["dnf", "history", "list", "--reverse"], check=False, capture=True
+    )
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        match = re.match(r"\s*(\d+)\s", line)
+        if match:
+            return match.group(1)
+    return None
 
-    A normal administrator starts and stops PatchTrack with
-    ``systemctl start|stop patchtrack`` and reads the stack's output with
-    ``journalctl -u patchtrack``. The service runs Compose in the foreground so
-    systemd's active state reflects the running stack rather than the result of
-    a one-shot command.
+
+def rpm_packages() -> set:
+    result = run_command(
+        ["rpm", "-qa", "--qf", "%{NAME}\n"], check=False, capture=True
+    )
+    return set(result.stdout.split())
+
+
+def dnf_install(cfg: Config, packages: Sequence[str],
+                actions: List[RollbackAction]) -> None:
+    missing = [package for package in packages if package not in rpm_packages()]
+    if not missing:
+        info("already installed: " + ", ".join(packages))
+        return
+    result = run_command(
+        ["dnf", "-y", "install", *missing],
+        check=False, capture=True, env=command_environment(cfg),
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise InstallerError(
+            "package installation failed: " + (detail[-1] if detail else "unknown error")
+        )
+    transaction = latest_dnf_transaction()
+    if transaction:
+        actions.append(DnfTransaction(transaction, missing))
+
+
+def postgresql_unit() -> str:
+    """The host's PostgreSQL unit name (``postgresql`` or ``postgresql-NN``)."""
+    result = run_command(
+        ["systemctl", "list-unit-files", "postgresql*.service", "--no-legend"],
+        check=False, capture=True,
+    )
+    names = [
+        line.split()[0] for line in result.stdout.splitlines() if line.split()
+    ]
+    if "postgresql.service" in names:
+        return "postgresql"
+    for name in names:
+        if name.startswith("postgresql-") and name.endswith(".service"):
+            return name[: -len(".service")]
+    return "postgresql"
+
+
+def find_python() -> Optional[str]:
+    for name in ("python3.12", "python3.11", "python3.10", "python3"):
+        path = shutil.which(name)
+        if not path:
+            continue
+        result = subprocess.run(
+            [path, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 0:
+            try:
+                major, minor = (int(part) for part in result.stdout.split())
+            except (TypeError, ValueError):
+                continue
+            if (major, minor) >= (3, 10):
+                return path
+    return None
+
+
+def venv_python(cfg: Config) -> Path:
+    return cfg.venv_dir / "bin" / "python"
+
+
+def create_venv(cfg: Config, venv_dir: Optional[Path] = None) -> Path:
+    """Create a virtualenv and return its interpreter."""
+    target = venv_dir or cfg.venv_dir
+    python = find_python()
+    if python is None:
+        raise InstallerError("Python 3.10+ is required")
+    if target.exists():
+        raise InstallerError(f"{target} already exists")
+    run_command([python, "-m", "venv", str(target)])
+    interpreter = target / "bin" / "python"
+    # RHEL's python3.12 package normally provides ensurepip through the pip
+    # wheel RPM. If venv was built without it, bootstrap pip from the bundled
+    # ensurepip data; this is still an offline operation.
+    probe = run_command(
+        [str(interpreter), "-m", "pip", "--version"], check=False, capture=True
+    )
+    if probe.returncode != 0:
+        bootstrap = run_command(
+            [str(interpreter), "-m", "ensurepip", "--upgrade"],
+            check=False, capture=True,
+        )
+        if bootstrap.returncode != 0:
+            raise InstallerError(
+                "pip is unavailable in the new virtualenv and ensurepip could "
+                "not bootstrap it. Install the python3.12-pip RPM (it provides "
+                "the bundled pip wheel) and retry."
+            )
+    return interpreter
+
+
+def install_requirements(
+    cfg: Config,
+    venv_dir: Optional[Path] = None,
+    *,
+    offline: Optional[bool] = None,
+    wheelhouse: Optional[Path] = None,
+) -> None:
+    """Install the pinned runtime requirements into a virtualenv.
+
+    The lock file is used when it is present; the readable direct-pin file is
+    only a fallback for a source tree that has not generated a lock yet.
     """
-    if runtime == "docker":
-        compose = "/usr/bin/docker compose"
-        after = "network-online.target docker.service"
-        requires = "Requires=docker.service\n"
+    target = venv_dir or cfg.venv_dir
+    requirements = cfg.install_dir / "deploy" / "requirements"
+    lock = requirements / "requirements.lock.txt"
+    plain = requirements / "requirements.txt"
+    use_offline = cfg.offline if offline is None else offline
+    use_wheelhouse = wheelhouse if wheelhouse is not None else cfg.wheelhouse
+    pip = [str(target / "bin" / "python"), "-m", "pip", "install"]
+    if use_offline:
+        if not use_wheelhouse:
+            raise InstallerError("offline installation needs a wheelhouse")
+        pip += ["--no-index", "--find-links", str(use_wheelhouse)]
+    if lock.is_file():
+        pip += ["--require-hashes", "-r", str(lock)]
     else:
-        compose = "/usr/bin/podman-compose"
-        after = "network-online.target"
-        requires = ""
-    files = "-f docker-compose.yml -f docker-compose.secrets.yml"
+        pip += ["-r", str(plain)]
+    result = run_command(
+        pip, check=False, capture=True, env=command_environment(cfg)
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise InstallerError(
+            "Python dependency installation failed: "
+            + (detail[-1] if detail else "pip failed")
+        )
+
+
+# --------------------------------------------------------------- unit text
+
+def _unit_header(description: str, documentation: str) -> str:
     return (
-        f"# {SYSTEMD_UNIT_MARKER} for {install_dir}.\n"
-        "#\n"
-        "# Start, stop and inspect the application with systemctl and\n"
-        "# journalctl. Do not run compose directly while this unit is active;\n"
-        "# use systemctl restart after changing .env or the Compose files.\n"
-        "[Unit]\n"
-        "Description=PatchTrack application\n"
-        f"Documentation=file:{install_dir}/docs/start-stop.md\n"
+        f"# {SYSTEMD_UNIT_MARKER}.\n"
+        f"# Generated for {description}.\n"
+        f"[Unit]\n"
+        f"Description={description}\n"
+        f"Documentation=file:{documentation}\n"
+    )
+
+
+def render_instance_unit(cfg: Config) -> str:
+    return (
+        _unit_header("PatchTrack %i service", str(cfg.install_dir / "docs" / "operations-runbook.md"))
+        + "After=network-online.target postgresql.service patchtrack-migrate.service\n"
         "Wants=network-online.target\n"
-        f"After={after}\n"
-        f"{requires}"
-        f"ConditionPathExists={install_dir}/docker-compose.yml\n"
+        "Requires=patchtrack-migrate.service\n"
+        f"ConditionPathIsDirectory={cfg.install_dir}/services/%i\n"
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"WorkingDirectory={install_dir}\n"
-        f"ExecStart={compose} {files} up --remove-orphans\n"
-        f"ExecStop={compose} {files} stop\n"
+        f"User={cfg.service_user}\n"
+        f"Group={cfg.service_user}\n"
+        "Environment=PATCHTRACK_LOG_LEVEL=info\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        f"EnvironmentFile={cfg.env_file}\n"
+        f"EnvironmentFile={cfg.ports_dir}/%i\n"
+        "Environment=PATCHTRACK_SERVICE=%i\n"
+        f"Environment=PYTHONPATH={cfg.install_dir}/services/common:{cfg.install_dir}/services\n"
+        f"WorkingDirectory={cfg.install_dir}\n"
+        f"ExecStart={venv_python(cfg)} -m patchtrack_common.serve app.main:app "
+        f"--app-dir {cfg.install_dir}/services/%i "
+        "--host ${HOST} --port ${PORT} "
+        "--proxy-headers --forwarded-allow-ips ${PATCHTRACK_FORWARDED_IPS} "
+        "--log-level ${PATCHTRACK_LOG_LEVEL}\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "TimeoutStopSec=30\n"
+        "KillSignal=SIGTERM\n"
+        "\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n"
+        "PrivateDevices=true\n"
+        "ProtectSystem=strict\n"
+        "ProtectHome=true\n"
+        "ProtectKernelTunables=true\n"
+        "ProtectKernelModules=true\n"
+        "ProtectControlGroups=true\n"
+        "RestrictSUIDSGID=true\n"
+        "RestrictRealtime=true\n"
+        "LockPersonality=true\n"
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n"
+        f"ReadWritePaths={cfg.data_dir}\n"
+        "CapabilityBoundingSet=\n"
+        "AmbientCapabilities=\n"
+        "SystemCallArchitectures=native\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def render_migrate_unit(cfg: Config) -> str:
+    return (
+        _unit_header("PatchTrack database migrations", str(cfg.install_dir / "docs" / "upgrade-rollback.md"))
+        + "After=network-online.target postgresql.service\n"
+        "Wants=network-online.target\n"
+        "Before=patchtrack@identity.service patchtrack@inventory.service "
+        "patchtrack@compliance.service patchtrack@reporting.service "
+        "patchtrack@gateway.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        f"User={cfg.service_user}\n"
+        f"Group={cfg.service_user}\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        f"EnvironmentFile={cfg.env_file}\n"
+        f"Environment=PYTHONPATH={cfg.install_dir}/services/common:{cfg.install_dir}/services\n"
+        f"WorkingDirectory={cfg.install_dir}\n"
+        f"ExecStart={venv_python(cfg)} -m patchtrack_common.migrate\n"
+        "\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n"
+        "ProtectSystem=strict\n"
+        "ProtectHome=true\n"
+        f"ReadWritePaths={cfg.data_dir}\n"
+        "CapabilityBoundingSet=\n"
+        "AmbientCapabilities=\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def render_backup_unit(cfg: Config) -> str:
+    return (
+        _unit_header("PatchTrack data-archive worker", str(cfg.install_dir / "docs" / "backup-restore.md"))
+        + "After=network-online.target postgresql.service patchtrack-migrate.service\n"
+        "Wants=network-online.target\n"
+        "Requires=patchtrack-migrate.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"User={cfg.service_user}\n"
+        f"Group={cfg.service_user}\n"
+        f"EnvironmentFile={cfg.env_file}\n"
+        f"WorkingDirectory={cfg.install_dir}\n"
+        f"ExecStart={cfg.install_dir}/deploy/backup/backup-worker.sh\n"
         "Restart=on-failure\n"
         "RestartSec=10\n"
+        "TimeoutStopSec=30\n"
+        "KillSignal=SIGTERM\n"
+        "\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n"
+        "PrivateDevices=true\n"
+        "ProtectSystem=strict\n"
+        "ProtectHome=true\n"
+        "ProtectKernelTunables=true\n"
+        "ProtectKernelModules=true\n"
+        "ProtectControlGroups=true\n"
+        "RestrictSUIDSGID=true\n"
+        "RestrictRealtime=true\n"
+        "LockPersonality=true\n"
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n"
+        f"ReadWritePaths={cfg.data_dir}\n"
+        "CapabilityBoundingSet=\n"
+        "AmbientCapabilities=\n"
+        "SystemCallArchitectures=native\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def render_target_unit(cfg: Config) -> str:
+    return (
+        _unit_header("PatchTrack application services", str(cfg.install_dir / "docs" / "start-stop.md"))
+        + "Wants=network-online.target\n"
+        "After=network-online.target postgresql.service patchtrack-migrate.service\n"
+        "Wants=patchtrack@identity.service "
+        "patchtrack@inventory.service "
+        "patchtrack@compliance.service "
+        "patchtrack@reporting.service "
+        "patchtrack@gateway.service "
+        "patchtrack-backup.service\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def render_app_unit(cfg: Config) -> str:
+    return (
+        _unit_header("PatchTrack application", str(cfg.install_dir / "docs" / "start-stop.md"))
+        + "Wants=network-online.target patchtrack.target\n"
+        "After=network-online.target\n"
+        f"ConditionPathIsDirectory={cfg.install_dir}/services\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        "ExecStart=/usr/bin/systemctl start patchtrack.target\n"
+        "ExecStop=/usr/bin/systemctl stop patchtrack.target\n"
         "TimeoutStartSec=300\n"
         "TimeoutStopSec=180\n"
         "\n"
@@ -1477,428 +1764,66 @@ def compose_service_unit(install_dir: Path, runtime: str) -> str:
     )
 
 
+def render_units(cfg: Config) -> Dict[str, str]:
+    return {
+        "patchtrack@.service": render_instance_unit(cfg),
+        "patchtrack-migrate.service": render_migrate_unit(cfg),
+        "patchtrack-backup.service": render_backup_unit(cfg),
+        "patchtrack.target": render_target_unit(cfg),
+        "patchtrack.service": render_app_unit(cfg),
+    }
+
+
 def systemd_unit_is_installer_owned(text: str, install_dir: Path) -> bool:
-    """True when a unit was written for this installation, not by an operator."""
-    return (
-        SYSTEMD_UNIT_MARKER in text
-        and f"WorkingDirectory={install_dir}" in text
-    )
+    return SYSTEMD_UNIT_MARKER in text and str(install_dir) in text
 
 
-class SystemdServiceUnit(RollbackAction):
-    """Disable and remove the Compose service unit during rollback."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.description = f"systemd service: {path}"
-
-    def rollback(self) -> None:
-        if command_exists("systemctl"):
-            run_command(
-                ["systemctl", "disable", "--now", self.path.name],
-                check=False, capture=True,
-            )
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
-        if command_exists("systemctl"):
-            run_command(["systemctl", "daemon-reload"], check=False, capture=True)
-
-
-class DockerProxyConfig(RollbackAction):
-    """Remove the proxy drop-in and restart Docker when rolling back."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.description = f"Docker proxy configuration: {path}"
-
-    def rollback(self) -> None:
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
-        if not command_exists("systemctl"):
-            raise InstallerError(
-                "systemctl is unavailable; remove the Docker proxy drop-in and restart Docker manually"
-            )
-        reload_result = run_command(["systemctl", "daemon-reload"], check=False, capture=True)
-        if reload_result.returncode != 0:
-            raise InstallerError(
-                "could not reload systemd: " + (reload_result.stderr or "").strip()
-            )
-        active = run_command(["systemctl", "is-active", "docker"], capture=True, check=False)
-        if active.returncode == 0 and active.stdout.strip() == "active":
-            restart = run_command(["systemctl", "restart", "docker"], check=False, capture=True)
-            if restart.returncode != 0:
-                raise InstallerError(
-                    "could not restart Docker after removing its proxy configuration: "
-                    + (restart.stderr or "").strip()
-                )
-
-
-class DnfTransaction(RollbackAction):
-    def __init__(self, transaction_id: str, packages: Iterable[str]):
-        self.transaction_id = transaction_id
-        self.packages = sorted(set(packages))
-        self.description = f"dnf transaction {transaction_id}"
-
-    def rollback(self) -> None:
-        if not command_exists("dnf"):
-            raise InstallerError(
-                f"dnf is unavailable; undo transaction {self.transaction_id} manually"
-            )
-        result = run_command(
-            ["dnf", "-y", "history", "undo", self.transaction_id],
-            check=False, capture=True,
-        )
-        if result.returncode == 0:
-            return
-        if self.packages:
-            warn(
-                f"dnf history undo {self.transaction_id} failed; removing the "
-                f"{len(self.packages)} package(s) it added"
-            )
-            removed = run_command(
-                ["dnf", "-y", "remove"] + self.packages,
-                check=False, capture=True,
-            )
-            if removed.returncode == 0:
-                return
-            raise InstallerError(
-                f"could not undo dnf transaction {self.transaction_id}: "
-                + (removed.stderr or "").strip()
-            )
-        raise InstallerError(
-            f"could not undo dnf transaction {self.transaction_id}: "
-            + (result.stderr or "").strip()
-        )
-
-
-class CreatedRepoFile(RollbackAction):
-    def __init__(self, path: Path):
-        self.path = path
-        self.description = f"created package repository file: {path}"
-
-    def rollback(self) -> None:
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            return
-
-
-class ComposeProject(RollbackAction):
-    def __init__(self, cfg: Config, runtime: str):
-        self.cfg = cfg
-        self.runtime = runtime
-        self.description = "compose containers, networks and named volumes"
-
-    def rollback(self) -> None:
-        binary = "docker" if self.runtime == "docker" else "podman-compose"
-        if not command_exists(binary):
-            raise InstallerError(
-                f"{binary} is unavailable; remove the PatchTrack compose project manually"
-            )
-        result = compose(
-            self.cfg, self.runtime, "down", "--volumes", "--remove-orphans",
-            check=False, capture=True,
-        )
-        if result.returncode != 0:
-            raise InstallerError(
-                "compose down failed: " + (result.stderr or result.stdout or "").strip()
-            )
-
-
-class ContainerImage(RollbackAction):
-    def __init__(self, runtime: str, image: str):
-        self.runtime = runtime
-        self.image = image
-        self.description = f"container image: {image}"
-
-    def rollback(self) -> None:
-        if not image_exists(self.runtime, self.image):
-            return
-        if self.runtime == "docker":
-            result = run_command(
-                ["docker", "image", "rm", "-f", self.image], check=False, capture=True
-            )
-        else:
-            result = run_command(
-                ["podman", "image", "rm", "-f", self.image], check=False, capture=True
-            )
-        if result.returncode != 0:
-            raise InstallerError(
-                f"could not remove image {self.image}: "
-                + (result.stderr or result.stdout or "").strip()
-            )
-
-
-# -------------------------------------------------------------------- helpers
-
-def remove_tree(path: Path) -> None:
-    path = path.resolve()
-    if path in PROTECTED_PATHS:
-        raise InstallerError(f"refusing to remove protected path {path}")
-    if not path.exists() and not path.is_symlink():
-        return
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-        return
-    shutil.rmtree(str(path))
-
-
-def ensure_group(name: str, actions: List[RollbackAction]) -> int:
-    try:
-        return grp.getgrnam(name).gr_gid
-    except KeyError:
-        pass
-    if not command_exists("groupadd"):
-        raise InstallerError("groupadd is required to create the service group")
-    run_command(["groupadd", "--system", name])
-    actions.append(CreatedAccount("group", name))
-    return grp.getgrnam(name).gr_gid
-
-
-def ensure_user(name: str, group: str, home: Path, actions: List[RollbackAction]) -> Tuple[int, int]:
-    try:
-        record = pwd.getpwnam(name)
-        return record.pw_uid, record.pw_gid
-    except KeyError:
-        pass
-    nologin = "/sbin/nologin" if Path("/sbin/nologin").exists() else "/usr/sbin/nologin"
-    run_command([
-        "useradd", "--system", "--gid", group, "--home-dir", str(home),
-        "--shell", nologin, name,
-    ])
-    actions.append(CreatedAccount("user", name))
-    record = pwd.getpwnam(name)
-    return record.pw_uid, record.pw_gid
-
-
-def prepare_directory(
-    path: Path,
-    actions: List[RollbackAction],
-    *,
-    mode: int,
-    gid: Optional[int],
-    label: str,
-) -> None:
-    """Create a directory, or take an empty pre-existing one, and record it."""
-    if path.is_symlink() or path.exists():
-        if path.is_symlink() or not path.is_dir():
-            raise InstallerError(f"{label} {path} is not a real directory")
-        if any(path.iterdir()):
-            raise InstallerError(f"{label} {path} is not empty; refusing to overwrite it")
-        current = path.stat()
-        actions.append(DirectoryMetadata(
-            path, stat.S_IMODE(current.st_mode), current.st_uid, current.st_gid
-        ))
-        actions.append(EmptyOnRollback(path))
-        os.chmod(path, mode)
-        if gid is not None:
-            os.chown(path, 0, gid)
-        return
-
-    missing: List[Path] = []
-    cursor = path
-    while not cursor.exists():
-        missing.append(cursor)
-        cursor = cursor.parent
-    for candidate in reversed(missing):
-        candidate.mkdir(mode=0o700)
-        actions.append(CreatedDirectory(candidate, f"created {label}"))
-    os.chmod(path, mode)
-    if gid is not None:
-        os.chown(path, 0, gid)
-
-
-def write_file(
-    path: Path,
-    content: str,
-    actions: List[RollbackAction],
-    *,
-    mode: int,
-    gid: Optional[int] = None,
-    description: str = "created file",
-) -> None:
-    if path.exists() or path.is_symlink():
-        raise InstallerError(f"refusing to overwrite existing file {path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    fd = os.open(str(path), flags, mode)
-    actions.append(CreatedPath(path, description))
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(content)
-        os.chmod(path, mode)
-        if gid is not None:
-            os.chown(path, 0, gid)
-    finally:
-        pass
-
-
-def write_secret(path: Path, value: str, actions: List[RollbackAction], gid: int) -> None:
-    write_file(path, value + "\n", actions, mode=0o640, gid=gid, description="created secret file")
-
-
-def latest_dnf_transaction() -> Optional[str]:
-    if not command_exists("dnf"):
-        return None
-    result = run_command(["dnf", "-q", "history", "list"], capture=True, check=False)
-    if result.returncode != 0:
-        return None
-    ids = []
-    for line in result.stdout.splitlines():
-        match = re.match(r"\s*(\d+)\s*\|", line)
-        if match:
-            ids.append(match.group(1))
-    return max(ids, key=lambda value: int(value)) if ids else None
-
-
-def rpm_packages() -> set:
-    if not command_exists("rpm"):
-        return set()
-    result = run_command(["rpm", "-qa", "--qf", "%{NAME}\n"], capture=True, check=False)
-    if result.returncode != 0:
-        return set()
-    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
-
-
-def dnf_install(
-    cfg: Config, packages: Sequence[str], actions: List[RollbackAction]
-) -> None:
-    before_txn = latest_dnf_transaction()
-    before_packages = rpm_packages()
-    try:
-        run_command(
-            ["dnf", "-y", "install"] + list(packages),
-            env=command_environment(cfg),
-        )
-    finally:
-        after_txn = latest_dnf_transaction()
-        added = rpm_packages() - before_packages
-        if after_txn and after_txn != before_txn:
-            actions.append(DnfTransaction(after_txn, added))
-
-
-def compose(
-    cfg: Config,
-    runtime: str,
-    *args: str,
-    check: bool = True,
-    capture: bool = False,
-) -> subprocess.CompletedProcess:
-    if runtime == "docker":
-        command = ["docker", "compose"]
-    else:
-        command = ["podman-compose"]
-    command += [
-        "-f", "docker-compose.yml",
-        "-f", "docker-compose.secrets.yml",
-    ] + list(args)
-    return run_command(
-        command, cwd=cfg.install_dir, check=check, capture=capture,
-        env=command_environment(cfg),
-    )
-
-
-def sample_data_command(
-    cfg: Config,
-    runtime: str,
-    script: str,
-    *args: str,
-    reports_volume: Optional[str] = None,
-    image: Optional[str] = None,
-    project: str = COMPOSE_PROJECT,
-) -> List[str]:
-    """Build a one-off container that runs a sample-data maintenance script.
-
-    The application image does not contain ``scripts/``, so the installed
-    script is bind-mounted read-only. The secret files are mounted
-    individually, as Compose does: the configuration directory is not
-    traversable by the container's unprivileged user. The database URL and JWT
-    secret are read from files, so no credential appears on the command line
-    or in the container environment.
-    """
-    script_path = cfg.install_dir / "scripts" / script
-    command = [
-        runtime, "run", "--rm",
-        "--network", f"{project}_default",
-        "--volume",
-        f"{cfg.secrets_dir / 'database_url'}:/run/secrets/database_url:ro,z",
-        "--volume",
-        f"{cfg.secrets_dir / 'jwt_secret'}:/run/secrets/jwt_secret:ro,z",
-        "--volume",
-        f"{script_path}:/opt/patchtrack/scripts/{script}:ro,z",
-    ]
-    if reports_volume:
-        command += [
-            "--volume", f"{reports_volume}:/var/lib/patchtrack/reports:z",
-        ]
-    command += [
-        "--env", "PATCHTRACK_DATABASE_URL_FILE=/run/secrets/database_url",
-        "--env", "PATCHTRACK_JWT_SECRET_FILE=/run/secrets/jwt_secret",
-        image or cfg.image, "python", f"/opt/patchtrack/scripts/{script}",
-        *args,
-    ]
-    return command
-
-
-def image_exists(runtime: str, image: str) -> bool:
-    command = ["docker", "image", "inspect", image] if runtime == "docker" else [
-        "podman", "image", "exists", image,
-    ]
-    return run_command(command, check=False, capture=True).returncode == 0
-
-
-# --------------------------------------------------------------- installation
+# --------------------------------------------------------------- environment
 
 ENV_TEMPLATE = """\
 # Generated by the PatchTrack guided installer on {date}.
 #
-# Bootstrap credentials (database password, JWT secret, service token and the
-# PostgreSQL password) are file-backed in {secrets_dir} and are intentionally
-# blank here. Compose is always invoked with docker-compose.secrets.yml, which
-# mounts those files. Keep this file mode 0640 and owned by root:{group}.
+# This is a native deployment: five systemd services around a PostgreSQL
+# database. Bootstrap credentials are file-backed in {secrets_dir}; the
+# *_FILE variables below name those files. Keep this file mode 0640 and owned
+# by root:{group}.
 
 PATCHTRACK_VERSION={version}
 PATCHTRACK_ENVIRONMENT=production
 PATCHTRACK_SESSION_COOKIE_SECURE=auto
 PATCHTRACK_LOG_LEVEL=info
 
-POSTGRES_DB=patchtrack
-POSTGRES_USER=patchtrack
-POSTGRES_PASSWORD=
-POSTGRES_IMAGE=docker.io/library/postgres:17
-
-PATCHTRACK_DATABASE_URL=
-PATCHTRACK_JWT_SECRET=
-PATCHTRACK_SERVICE_TOKEN=
-PATCHTRACK_SECRETS_KEY=
+PATCHTRACK_DATABASE_URL_FILE={secrets_dir}/database_url
+PATCHTRACK_JWT_SECRET_FILE={secrets_dir}/jwt_secret
+PATCHTRACK_SERVICE_TOKEN_FILE={secrets_dir}/service_token
+PATCHTRACK_SECRETS_KEY_FILE={secrets_dir}/secrets_key
 
 PATCHTRACK_BIND_ADDRESS={bind}
 PATCHTRACK_GATEWAY_PORT={port}
 PATCHTRACK_TLS_ENABLED=true
 PATCHTRACK_TLS_HOSTNAME={hostname}
-PATCHTRACK_TLS_DIR=/var/lib/patchtrack/tls
-PATCHTRACK_REPORT_DIR=/var/lib/patchtrack/reports
-PATCHTRACK_SOLARIS_INBOX=/var/lib/patchtrack/solaris-inbox
+PATCHTRACK_TLS_DIR={data_dir}/tls
+PATCHTRACK_REPORT_DIR={data_dir}/reports
+PATCHTRACK_BACKUP_DIR={data_dir}/backups
+PATCHTRACK_RESTORE_UPLOAD_DIR={data_dir}/restore-uploads
+PATCHTRACK_SOLARIS_INBOX={data_dir}/solaris-inbox
 
 PATCHTRACK_FORWARDED_IPS=127.0.0.1
-PATCHTRACK_INTERNAL_FORWARDED_IPS=172.16.0.0/12
+
+PATCHTRACK_IDENTITY_URL=http://127.0.0.1:8001
+PATCHTRACK_INVENTORY_URL=http://127.0.0.1:8002
+PATCHTRACK_COMPLIANCE_URL=http://127.0.0.1:8003
+PATCHTRACK_REPORTING_URL=http://127.0.0.1:8004
 {proxy_block}"""
 
 
 def env_proxy_block(cfg: Config) -> str:
     if not cfg.proxy_url:
         return ""
-    # Single quotes stop Compose from interpolating '$' characters in a
-    # password. The services and the compose network bypass the proxy.
     value = cfg.proxy_url
     no_proxy = cfg.no_proxy
     return (
-        "# Outbound proxy for integrations and SMTP. Internal compose services and\n"
-        "# loopback bypass it through NO_PROXY. This file is mode 0640 root:<group>;\n"
-        "# use a proxy without credentials, or a credential the host may store here.\n"
+        "# Outbound proxy for integrations and SMTP. Loopback bypasses it.\n"
         f"HTTP_PROXY='{value}'\n"
         f"HTTPS_PROXY='{value}'\n"
         f"NO_PROXY='{no_proxy}'\n"
@@ -1917,8 +1842,18 @@ def build_env(cfg: Config, group: str) -> str:
         bind=cfg.bind_address,
         port=cfg.gateway_port,
         hostname=cfg.tls_hostname,
+        data_dir=cfg.data_dir,
         proxy_block=env_proxy_block(cfg),
     )
+
+
+def build_ports(cfg: Config) -> Dict[str, str]:
+    values = {
+        name: f"PORT={BACKEND_PORTS[name]}\nHOST=127.0.0.1\n"
+        for name in SERVICES if name != "gateway"
+    }
+    values["gateway"] = f"PORT={cfg.gateway_port}\nHOST={cfg.bind_address}\n"
+    return values
 
 
 def copy_application(cfg: Config, source: Optional[Path] = None) -> None:
@@ -1944,8 +1879,6 @@ def copy_application(cfg: Config, source: Optional[Path] = None) -> None:
         str(source_tree), str(cfg.install_dir),
         symlinks=True, dirs_exist_ok=True, ignore=ignore,
     )
-    # The source tree may itself be a working copy. Never copy a live .env or
-    # any generated runtime state, even if the ignore callback missed one.
     for forbidden in (cfg.install_dir / ".env", cfg.install_dir / ".runtime"):
         if forbidden.is_symlink() or forbidden.is_file():
             forbidden.unlink()
@@ -1973,140 +1906,227 @@ def wait_for(
 
 
 class Installer:
-    def __init__(self, cfg: Config, runtime: RuntimePlan):
+    def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.plan = runtime
         self.actions: List[RollbackAction] = []
         self.gid = 0
+        self.uid = 0
         self.admin_created = False
         self.completed = False
         self.created_user = False
         self.created_group = False
-        self.prebuilt_image = False
-        self.image_loaded = False
+        self.created_database = False
+        self.created_role = False
+        self.database_local = not bool(cfg.database_url)
+        self.jwt_secret = ""
+        self.service_token = ""
+        self.secrets_key = ""
         self.sample_loaded = False
         self.sample_error = ""
-        # Docker keeps containers under /var/lib/docker and, with the
-        # containerd image store, images under /var/lib/containerd. Podman
-        # uses /var/lib/containers for both. Record which of these the host
-        # already had, so rollback removes only data this installation created.
-        if runtime.runtime == "docker":
-            self._data_dirs = (Path("/var/lib/docker"), Path("/var/lib/containerd"))
-        else:
-            self._data_dirs = (Path("/var/lib/containers"),)
-        self._data_existed = {path: path.exists() for path in self._data_dirs}
+        self._database_checked = False
 
-    # -- package and service changes
+    # -- packages and database
 
     def install_packages(self) -> None:
-        if not self.plan.install_packages:
+        if self.cfg.rpm_dir is not None:
+            self.install_local_packages()
             return
-        step("Installing the container runtime")
-        if not command_exists("dnf"):
-            raise InstallerError("dnf is required to install the container runtime")
-        if self.plan.runtime == "docker":
-            repo = Path("/etc/yum.repos.d/docker-ce.repo")
-            if not repo.exists() and not self.cfg.airgap:
-                repo_url = (
-                    "https://download.docker.com/linux/rhel/docker-ce.repo"
-                    if os_release().get("ID") == "rhel"
-                    else "https://download.docker.com/linux/centos/docker-ce.repo"
-                )
-                info("Adding the Docker CE package repository")
-                dnf_install(self.cfg, ["dnf-plugins-core"], self.actions)
-                try:
-                    run_command(
-                        ["dnf", "config-manager", "--add-repo", repo_url],
-                        env=command_environment(self.cfg),
-                    )
-                finally:
-                    if repo.exists():
-                        self.actions.append(CreatedRepoFile(repo))
-            elif not repo.exists():
-                info(
-                    "air-gap mode: using the host's configured dnf repositories; "
-                    "no remote Docker CE repository will be added"
-                )
-            dnf_install(
-                self.cfg,
-                ["docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin"],
-                self.actions,
+        packages: List[str] = []
+        if find_python() is None:
+            packages.extend(["python3.12", "python3.12-pip"])
+        if not command_exists("psql") or not command_exists("pg_dump") or not command_exists("pg_restore"):
+            # pgcrypto and citext (migration 000) ship in contrib on RHEL.
+            packages.extend(["postgresql-server", "postgresql", "postgresql-contrib"])
+        packages.extend(BASE_PACKAGES)
+        step("Installing distribution packages")
+        dnf_install(self.cfg, packages, self.actions)
+        self._verify_installed_tools()
+
+    def install_local_packages(self) -> None:
+        """Install the bundle's RPMs without consulting any repository.
+
+        Satellite-only installations can omit --rpm-dir and use the host's
+        configured repositories. A fully air-gapped host passes the bundle's
+        rpms/ directory, and no repository is contacted at all.
+        """
+        rpms = sorted((self.cfg.rpm_dir or Path()).glob("*.rpm"))
+        if not rpms:
+            raise InstallerError(
+                f"no .rpm files in {self.cfg.rpm_dir}; pass the bundle's rpms/ directory"
             )
-        else:
-            dnf_install(self.cfg, ["podman", "podman-compose"], self.actions)
-        info(f"{self.plan.label} installed")
-
-    def start_runtime(self) -> None:
-        for path in self._data_dirs:
-            if self._data_existed[path]:
-                continue
-            # Starting the runtime creates this directory. Record it before the
-            # service state so rollback stops the daemon first, then removes
-            # the data that only this installation could have created.
-            self.actions.append(RemoveTree(
-                path, "removed container data created by this installation"
+        step("Installing distribution packages from the offline bundle")
+        result = run_command(
+            ["dnf", "-y", "--disablerepo=*", "--noplugins",
+             "--setopt=install_weak_deps=False", "install",
+             *[str(path) for path in rpms]],
+            check=False, capture=True, env=command_environment(self.cfg),
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            raise InstallerError(
+                "offline RPM installation failed: "
+                + (detail[-1] if detail else "dnf failed")
+                + ". The bundle must be built for this host's architecture and "
+                "release, with every dependency included."
+            )
+        transaction = latest_dnf_transaction()
+        if transaction:
+            self.actions.append(DnfTransaction(
+                transaction, [path.name for path in rpms]
             ))
-        if self.plan.runtime == "podman":
-            result = run_command(["podman", "info"], capture=True, check=False)
-            if result.returncode != 0:
-                raise InstallerError(
-                    "podman is not usable: " + ((result.stderr or "").strip().splitlines()[-1:] or ["unknown error"])[0]
-                )
-            return
+        self._verify_installed_tools()
 
-        step("Preparing the Docker service")
-        active = run_command(["systemctl", "is-active", "docker"], capture=True, check=False)
-        enabled = run_command(["systemctl", "is-enabled", "docker"], capture=True, check=False)
+    def _verify_installed_tools(self) -> None:
+        if find_python() is None:
+            raise InstallerError(
+                "Python 3.10+ is still unavailable after package installation"
+            )
+        if not (command_exists("psql") and command_exists("pg_dump")
+                and command_exists("pg_restore")):
+            raise InstallerError(
+                "PostgreSQL client tools are still unavailable after package installation"
+            )
+        info("packages installed")
+
+    def prepare_database(self) -> None:
+        self.cfg.db_password = secrets.token_hex(32)
+        if self.cfg.database_url:
+            step("Checking the external database")
+            parsed = urllib.parse.urlsplit(libpq_url(self.cfg.database_url))
+            if parsed.username:
+                self.cfg.db_role = parsed.username
+            if parsed.path and parsed.path.strip("/"):
+                self.cfg.db_name = parsed.path.strip("/")
+            self._check_external_database()
+            return
+        step("Preparing the local PostgreSQL database")
+        if not PGDATA.exists() or not (PGDATA / "PG_VERSION").exists():
+            info("initialising the PostgreSQL cluster")
+            result = run_command(
+                ["postgresql-setup", "--initdb"], check=False, capture=True
+            )
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip().splitlines()
+                raise InstallerError(
+                    "could not initialise PostgreSQL: "
+                    + (detail[-1] if detail else "postgresql-setup failed")
+                )
+        unit = postgresql_unit()
+        active = run_command(
+            ["systemctl", "is-active", unit], capture=True, check=False
+        )
+        enabled = run_command(
+            ["systemctl", "is-enabled", unit], capture=True, check=False
+        )
         was_active = active.returncode == 0 and active.stdout.strip() == "active"
         was_enabled = enabled.returncode == 0 and enabled.stdout.strip() == "enabled"
-        self.actions.append(DockerServiceState(was_active, was_enabled))
-        if not was_active or not was_enabled:
-            info("enabling and starting Docker")
-            run_command(["systemctl", "enable", "--now", "docker"])
+        self.actions.append(ServiceState(unit, was_active, was_enabled))
+        run_command(["systemctl", "enable", "--now", unit])
         wait_for(
-            lambda: run_command(["docker", "info"], capture=True, check=False).returncode == 0,
-            timeout=60, interval=2, label="the Docker daemon",
+            lambda: command_exists("pg_isready") and run_command(
+                ["pg_isready", "-h", "127.0.0.1"], check=False, capture=True
+            ).returncode == 0,
+            timeout=90, interval=2, label="PostgreSQL",
         )
-        self.configure_docker_proxy()
-        info("Docker is ready")
 
-    def configure_docker_proxy(self) -> None:
-        """Let the daemon pull base images when the host uses a proxy."""
-        if self.plan.runtime != "docker" or not self.cfg.proxy_url:
-            return
-        current = run_command(
-            ["systemctl", "show", "docker", "--property=Environment"],
-            capture=True, check=False,
+        role_exists = self._psql_admin(
+            f"SELECT 1 FROM pg_roles WHERE rolname = '{self.cfg.db_role}'"
         )
-        if current.returncode == 0 and re.search(
-            r"(?i)\bhttps?_proxy=", current.stdout
-        ):
-            info("Docker daemon already has a proxy configured; leaving it unchanged")
-            return
-        path = DOCKER_PROXY_DROPIN
-        if path.exists() or path.is_symlink():
-            warn(
-                f"{path} already exists; leaving it unchanged. Verify that it points "
-                f"at {display_proxy(self.cfg.proxy_url)} before the image build."
+        database_exists = self._psql_admin(
+            f"SELECT 1 FROM pg_database WHERE datname = '{self.cfg.db_name}'"
+        )
+        if role_exists or database_exists:
+            raise InstallerError(
+                f"the local database or role already exists ({self.cfg.db_name}/"
+                f"{self.cfg.db_role}). Pass --database-url to use an existing "
+                "database, or remove the local objects deliberately."
             )
+        # PostgreSQL 13 still defaults password_encryption to md5; ask for a
+        # SCRAM verifier explicitly so the scram-sha-256 pg_hba rule works.
+        self._psql_admin(
+            "SET password_encryption = 'scram-sha-256'; "
+            f'CREATE ROLE "{self.cfg.db_role}" LOGIN CREATEDB PASSWORD '
+            f"'{self.cfg.db_password}'"
+        )
+        self.created_role = True
+        self.actions.append(DatabaseObjects(self.cfg, created_role=True, created_database=False))
+        self._psql_admin(
+            f'CREATE DATABASE "{self.cfg.db_name}" OWNER "{self.cfg.db_role}"'
+        )
+        self.created_database = True
+        # Replace the role-only action with the complete pair.
+        self.actions.pop()
+        self.actions.append(DatabaseObjects(self.cfg, created_role=True, created_database=True))
+        self.configure_pg_hba()
+        self._check_database_url()
+        info(f"local database {self.cfg.db_name} created for role {self.cfg.db_role}")
+
+    def _psql_admin(self, sql: str) -> bool:
+        result = run_command(
+            ["runuser", "-u", "postgres", "--", "psql", "-X", "-q", "-tAc", sql],
+            check=False, capture=True,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            raise InstallerError(
+                "PostgreSQL administration failed: "
+                + (detail[-1] if detail else "psql failed")
+            )
+        return bool(result.stdout.strip())
+
+    def configure_pg_hba(self) -> None:
+        try:
+            original = PG_HBA.read_text()
+        except OSError as exc:
+            raise InstallerError(f"cannot read {PG_HBA}: {exc}") from exc
+        if PG_HBA_MARKER in original:
+            raise InstallerError(
+                f"{PG_HBA} already contains a managed PatchTrack block; "
+                "inspect it before installing"
+            )
+        self.actions.append(PgHbaBlock())
+        # "all" databases, not only the application database: the backup
+        # worker and the upgrader connect to the maintenance database to
+        # create or rename the scratch database during a restore or rollback.
+        block = (
+            f"{PG_HBA_MARKER}\n"
+            f'host all "{self.cfg.db_role}" 127.0.0.1/32 scram-sha-256\n'
+            f'host all "{self.cfg.db_role}" ::1/128 scram-sha-256\n'
+            "# END PATCHTRACK MANAGED\n"
+        )
+        PG_HBA.write_text(block + original)
+        os.chmod(PG_HBA, 0o600)
+        run_command(
+            ["runuser", "-u", "postgres", "--", "psql", "-X", "-q",
+             "-c", "SELECT pg_reload_conf()"],
+            check=False, capture=True,
+        )
+        info(f"allowed the application role to connect in {PG_HBA}")
+
+    def _check_external_database(self) -> None:
+        if not command_exists("psql"):
             return
-        info("Configuring the Docker daemon to use " + display_proxy(self.cfg.proxy_url))
-        prepare_directory(
-            path.parent, self.actions, mode=0o755, gid=0,
-            label="Docker service configuration directory",
+        self._verify_database_url(self.cfg.database_url)
+
+    def _check_database_url(self) -> None:
+        self._verify_database_url(self.cfg.database_url_value())
+
+    def _verify_database_url(self, url: str) -> None:
+        if not url:
+            return
+        # psql does not understand SQLAlchemy's driver suffix.
+        plain = url.replace("postgresql+psycopg://", "postgresql://", 1)
+        result = run_command(
+            ["psql", plain, "-X", "-q", "-c", "SELECT 1"],
+            check=False, capture=True,
         )
-        write_file(
-            path, docker_proxy_unit(self.cfg), self.actions, mode=0o644,
-            description="created Docker proxy configuration",
-        )
-        self.actions.append(DockerProxyConfig(path))
-        run_command(["systemctl", "daemon-reload"])
-        info("restarting Docker to apply the proxy configuration")
-        run_command(["systemctl", "restart", "docker"])
-        wait_for(
-            lambda: run_command(["docker", "info"], capture=True, check=False).returncode == 0,
-            timeout=60, interval=2, label="the Docker daemon with the proxy configuration",
-        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            raise InstallerError(
+                "the database is not reachable: "
+                + (detail[-1] if detail else "connection failed")
+            )
+        self._database_checked = True
 
     # -- account and files
 
@@ -2123,7 +2143,7 @@ class Installer:
         except KeyError:
             self.created_user = True
         self.gid = ensure_group(self.cfg.service_user, self.actions)
-        ensure_user(
+        self.uid, self.gid = ensure_user(
             self.cfg.service_user, self.cfg.service_user, self.cfg.install_dir,
             self.actions,
         )
@@ -2139,42 +2159,66 @@ class Installer:
             self.cfg.secrets_dir, self.actions, mode=0o750, gid=self.gid,
             label="secrets directory",
         )
+        prepare_directory(
+            self.cfg.ports_dir, self.actions, mode=0o755, gid=self.gid,
+            label="ports directory",
+        )
+        prepare_directory(
+            self.cfg.data_dir, self.actions, mode=0o750, gid=self.gid,
+            label="data directory",
+        )
+        self.actions.append(RemoveTree(
+            self.cfg.data_dir, f"removed the data directory at {self.cfg.data_dir}"
+        ))
+        for name in ("reports", "backups", "restore-uploads", "solaris-inbox", "tls"):
+            path = self.cfg.data_dir / name
+            prepare_directory(path, self.actions, mode=0o750, gid=self.gid,
+                              label=f"{name} directory")
+            os.chown(path, self.uid, self.gid)
 
     def install_files(self) -> None:
         step("Installing the application files")
+        self.actions.append(RemoveTree(
+            self.cfg.install_dir, f"removed the application tree at {self.cfg.install_dir}"
+        ))
         copy_application(self.cfg)
-        run_command(
-            ["chown", "-R", f"{self.cfg.service_user}:{self.cfg.service_user}",
-             str(self.cfg.install_dir)]
-        )
+        run_command(["chown", "-R", f"{self.cfg.service_user}:{self.cfg.service_user}",
+                     str(self.cfg.install_dir)])
         info(f"application files installed in {self.cfg.install_dir}")
 
+        step("Creating the Python virtualenv")
+        self.actions.append(RemoveTree(self.cfg.venv_dir, "removed the virtualenv"))
+        create_venv(self.cfg)
+        install_requirements(self.cfg)
+        info("runtime dependencies installed")
+
+    def write_configuration(self) -> None:
         step("Generating configuration and bootstrap secrets")
-        db_password = secrets.token_hex(32)
-        jwt_secret = secrets.token_hex(32)
-        service_token = secrets.token_hex(32)
-        # The bundled image does not enable server TLS and is reachable only
-        # on the private Compose bridge. 'prefer' uses TLS if it is offered and
-        # never sends the database over a published host port.
-        database_url = (
-            "postgresql+psycopg://patchtrack:"
-            f"{db_password}@postgres:5432/patchtrack?sslmode=prefer"
-        )
+        self.jwt_secret = secrets.token_hex(32)
+        self.service_token = secrets.token_hex(32)
+        self.secrets_key = secrets.token_hex(32)
         write_file(
             self.cfg.env_file, build_env(self.cfg, self.cfg.service_user),
-            self.actions, mode=0o640, gid=self.gid, description="created environment file",
+            self.actions, mode=0o640, gid=self.gid,
+            description="created environment file",
         )
-        # Compose bind-mounts a file secret with the host file's ownership and
-        # mode, and the application image runs as UID 1001 / GID 0. Group root
-        # therefore lets the containers read the file while keeping it
-        # unreadable to every other host account (and to the unprivileged
-        # patchtrack service user used only by the native deployment).
-        write_secret(self.cfg.secrets_dir / "postgres_password", db_password, self.actions, 0)
-        write_secret(self.cfg.secrets_dir / "database_url", database_url, self.actions, 0)
-        write_secret(self.cfg.secrets_dir / "jwt_secret", jwt_secret, self.actions, 0)
-        write_secret(self.cfg.secrets_dir / "service_token", service_token, self.actions, 0)
-
+        write_secret(self.cfg.secrets_dir / "database_url",
+                     self.cfg.database_url_value(), self.actions, self.uid, self.gid)
+        write_secret(self.cfg.secrets_dir / "jwt_secret",
+                     self.jwt_secret, self.actions, self.uid, self.gid)
+        write_secret(self.cfg.secrets_dir / "service_token",
+                     self.service_token, self.actions, self.uid, self.gid)
+        write_secret(self.cfg.secrets_dir / "secrets_key",
+                     self.secrets_key, self.actions, self.uid, self.gid)
+        for name, content in build_ports(self.cfg).items():
+            write_file(
+                self.cfg.ports_dir / name, content, self.actions,
+                mode=0o644, gid=self.gid,
+                description=f"created {name} port file",
+            )
         link = self.cfg.install_dir / ".env"
+        if link.exists() or link.is_symlink():
+            link.unlink()
         os.symlink(str(self.cfg.env_file), str(link))
         self.actions.append(CreatedPath(link, "created environment symlink"))
 
@@ -2184,15 +2228,32 @@ class Installer:
             "install_dir": str(self.cfg.install_dir),
             "config_dir": str(self.cfg.config_dir),
             "secrets_dir": str(self.cfg.secrets_dir),
-            "runtime": self.plan.runtime,
+            "data_dir": str(self.cfg.data_dir),
+            "venv_dir": str(self.cfg.venv_dir),
+            "runtime": "native",
             "service_user": self.cfg.service_user,
+            "service_group": self.cfg.service_user,
             "created_user": self.created_user,
             "created_group": self.created_group,
-            "image": self.cfg.image,
-            "compose_project": "patchtrack",
+            "services": {**{name: port for name, port in BACKEND_PORTS.items()},
+                         "gateway": self.cfg.gateway_port},
             "gateway_url": self.cfg.public_url,
-            "installation_mode": "airgap" if self.cfg.airgap else "online",
-            "airgap_bundle": str(self.cfg.bundle_dir) if self.cfg.airgap and self.cfg.bundle_dir else None,
+            "installation_mode": "offline" if self.cfg.offline else "online",
+            "offline_wheelhouse": str(self.cfg.wheelhouse) if self.cfg.wheelhouse else None,
+            "offline_rpm_dir": str(self.cfg.rpm_dir) if self.cfg.rpm_dir else None,
+            "database": {
+                "name": self.cfg.db_name,
+                "role": self.cfg.db_role,
+                "local": self.database_local,
+                "created_database": self.created_database,
+                "created_role": self.created_role,
+                "created_by_installer": self.created_database or self.created_role,
+            },
+            "systemd": {
+                "dir": str(SYSTEMD_DIR),
+                "units": list(SYSTEMD_UNIT_NAMES),
+                "target": "patchtrack.target",
+            },
             "admin_username": self.cfg.admin_username if self.cfg.create_admin else None,
             "sample_data": {
                 "enabled": self.cfg.sample_data,
@@ -2206,10 +2267,9 @@ class Installer:
         write_file(
             self.cfg.config_dir / "install.json",
             json.dumps(metadata, indent=2, sort_keys=True) + "\n",
-            self.actions, mode=0o640, gid=self.gid, description="created install metadata",
+            self.actions, mode=0o640, gid=self.gid,
+            description="created install metadata",
         )
-        # The application tree is owned by the service account, but the
-        # configuration and secret files are root-owned and group-readable.
         os.chown(self.cfg.env_file, 0, self.gid)
         info("bootstrap secrets created under " + str(self.cfg.secrets_dir))
 
@@ -2232,174 +2292,44 @@ class Installer:
             verified_at=_dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         )
 
-    def install_systemd_unit(self) -> None:
-        step("Installing the systemd service")
-        if SYSTEMD_UNIT_PATH.exists() or SYSTEMD_UNIT_PATH.is_symlink():
-            raise InstallerError(
-                f"{SYSTEMD_UNIT_PATH} already exists; refusing to overwrite it"
-            )
-        unit = compose_service_unit(self.cfg.install_dir, self.plan.runtime)
-        # Record the rollback first: a partial write must still be cleaned up.
-        self.actions.append(SystemdServiceUnit(SYSTEMD_UNIT_PATH))
-        write_file(
-            SYSTEMD_UNIT_PATH, unit, [], mode=0o644,
-            description=f"created systemd service: {SYSTEMD_UNIT_PATH}",
-        )
+    def install_systemd_units(self) -> None:
+        step("Installing the systemd units")
+        for name, content in render_units(self.cfg).items():
+            path = SYSTEMD_DIR / name
+            if path.exists() or path.is_symlink():
+                raise InstallerError(
+                    f"{path} already exists; refusing to overwrite it"
+                )
+            self.actions.append(SystemdUnit(path))
+            write_file(path, content, [], mode=0o644,
+                       description=f"created systemd unit: {path}")
         run_command(["systemctl", "daemon-reload"])
-        run_command(["systemctl", "enable", SYSTEMD_SERVICE_NAME])
-        info(f"systemd service {SYSTEMD_SERVICE_NAME} is enabled")
+        info("systemd units installed")
 
-    def activate_systemd_unit(self) -> None:
-        step("Registering the running application with systemd")
+    def enable_services(self) -> None:
+        step("Enabling the PatchTrack services")
+        units = [
+            "patchtrack-migrate.service",
+            "patchtrack.target",
+            "patchtrack.service",
+            *[f"patchtrack@{name}.service" for name in SERVICES],
+            "patchtrack-backup.service",
+        ]
+        run_command(["systemctl", "enable", *units])
+        info("services enabled at boot")
+
+    def start_services(self) -> None:
+        step("Starting PostgreSQL migrations and the PatchTrack services")
         result = run_command(
-            ["systemctl", "start", SYSTEMD_SERVICE_NAME],
-            check=False, capture=True,
+            ["systemctl", "start", "patchtrack.target"], check=False, capture=True
         )
         if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
             raise InstallerError(
-                f"could not start {SYSTEMD_SERVICE_NAME}: "
-                + ((result.stderr or result.stdout or "").strip() or "unknown error")
+                "could not start the PatchTrack services: "
+                + (detail[-1] if detail else "systemctl failed")
             )
-        info(f"{SYSTEMD_SERVICE_NAME} is active; use systemctl to manage it")
-
-    # -- containers
-
-    def load_archive(self, archive: Path) -> None:
-        if not archive.is_file():
-            raise InstallerError(f"{archive} is missing from the air-gap bundle")
-        runtime = self.plan.runtime
-        run_command(
-            [runtime, "load", "-i", str(archive)],
-            env=command_environment(self.cfg),
-        )
-
-    def tag_loaded_application(self) -> None:
-        """Make the bundle's application image visible as patchtrack:<version>."""
-        runtime = self.plan.runtime
-        if image_exists(runtime, self.cfg.image):
-            return
-        version = self.cfg.version
-        candidates = (
-            f"docker.io/library/patchtrack:{version}",
-            f"localhost/patchtrack:{version}",
-            f"patchtrack:{version}",
-        )
-        for candidate in candidates:
-            if not image_exists(runtime, candidate):
-                continue
-            target = (
-                f"localhost/patchtrack:{version}"
-                if runtime == "podman" else self.cfg.image
-            )
-            run_command([runtime, "tag", candidate, target])
-            if image_exists(runtime, self.cfg.image):
-                if runtime == "podman" and candidate != target:
-                    # Keep only the tag the manifest and uninstaller use.
-                    run_command(
-                        ["podman", "image", "rm", candidate],
-                        check=False, capture=True,
-                    )
-                info(f"tagged {candidate} as {self.cfg.image}")
-                return
-        raise InstallerError(
-            f"the bundle did not provide {self.cfg.image}; expected one of "
-            + ", ".join(candidates)
-        )
-
-    def prepare_images(self) -> None:
-        if not self.cfg.airgap:
-            return
-        step("Preparing the air-gap images")
-        runtime = self.plan.runtime
-        archives = bundle_archives(self.cfg.version)
-
-        if self.cfg.bundle_dir:
-            # The bundle is the verified source of both images. Loading it
-            # replaces a stale image that happens to carry the same tag.
-            existed = image_exists(runtime, self.cfg.image)
-            self.load_archive(self.cfg.bundle_dir / archives["app"])
-            self.image_loaded = True
-            if not existed:
-                self.actions.append(ContainerImage(runtime, self.cfg.image))
-            self.tag_loaded_application()
-
-            self.load_archive(self.cfg.bundle_dir / archives["postgres"])
-            info(f"loaded {AIRGAP_POSTGRES_IMAGE} from the bundle")
-        else:
-            for label, image in (
-                ("application", self.cfg.image),
-                ("PostgreSQL", AIRGAP_POSTGRES_IMAGE),
-            ):
-                if not image_exists(runtime, image):
-                    raise InstallerError(
-                        f"{image} is not loaded and no --bundle-dir was given"
-                    )
-                info(f"{image} is already loaded ({label})")
-
-        self.prebuilt_image = True
-        info(f"using {self.cfg.image} loaded from the air-gap bundle"
-             if self.image_loaded else f"using {self.cfg.image} already present")
-
-    def compose_up(self, *targets: str) -> subprocess.CompletedProcess:
-        args = ["up", "-d"]
-        if self.cfg.airgap and self.plan.runtime == "docker":
-            args += ["--pull", "never"]
-        args += list(targets)
-        return compose(self.cfg, self.plan.runtime, *args)
-
-    def build_and_start(self) -> None:
-        present, detail = compose_project_present(self.plan.runtime)
-        if present:
-            raise InstallerError(detail)
-
-        if self.prebuilt_image:
-            step("Using the preloaded PatchTrack image")
-            info(f"{self.cfg.image} will not be rebuilt")
-        else:
-            step("Building the PatchTrack image")
-            image_existed = image_exists(self.plan.runtime, self.cfg.image)
-            if not image_existed:
-                self.actions.append(ContainerImage(self.plan.runtime, self.cfg.image))
-
-        if self.plan.runtime == "docker":
-            config_check = compose(self.cfg, "docker", "config", "--quiet",
-                                   check=False, capture=True)
-            if config_check.returncode != 0:
-                raise InstallerError(
-                    "compose configuration is invalid: "
-                    + ((config_check.stderr or config_check.stdout or "").strip())
-                )
-            if not self.prebuilt_image:
-                compose(self.cfg, "docker", "build")
-        elif not self.prebuilt_image:
-            run_command(
-                ["podman", "build", "--format", "docker", "-t", self.cfg.image,
-                 "-f", "deploy/container/Dockerfile", "."],
-                cwd=self.cfg.install_dir,
-                env=command_environment(self.cfg),
-            )
-        if self.prebuilt_image:
-            info(f"image {self.cfg.image} is ready")
-        else:
-            info(f"image {self.cfg.image} built")
-
-        step("Starting PostgreSQL and applying migrations")
-        self.actions.append(ComposeProject(self.cfg, self.plan.runtime))
-        self.compose_up("postgres")
-        wait_for(
-            lambda: compose(
-                self.cfg, self.plan.runtime, "exec", "-T", "postgres",
-                "pg_isready", "-U", "patchtrack", "-d", "patchtrack",
-                check=False, capture=True,
-            ).returncode == 0,
-            timeout=120, interval=3, label="PostgreSQL",
-        )
-        compose(self.cfg, self.plan.runtime, "run", "--rm", "migrate")
-        info("migrations applied")
-
-        step("Starting the PatchTrack services")
-        self.compose_up()
-        info("containers started")
+        info("services started")
 
     def load_sample_data(self) -> None:
         if not self.cfg.sample_data:
@@ -2409,16 +2339,26 @@ class Installer:
             f"seeding {self.cfg.sample_assets} sample servers and "
             f"{self.cfg.sample_years} years of history; every record is marked synthetic"
         )
-        command = sample_data_command(
-            self.cfg, self.plan.runtime, "seed-demo.py",
-            "--assets", str(self.cfg.sample_assets),
-            "--years", str(self.cfg.sample_years),
-        )
-        # Stream the seed's progress: generating years of history can take a
-        # few minutes, and a silent installer looks hung.
+        environment = dict(os.environ)
+        environment.update({
+            "PATCHTRACK_DATABASE_URL": self.cfg.database_url_value(),
+            "PATCHTRACK_JWT_SECRET": self.jwt_secret,
+            "PATCHTRACK_SERVICE_TOKEN": self.service_token,
+            "PATCHTRACK_ENVIRONMENT": "production",
+            "PATCHTRACK_SCHEDULER_ENABLED": "false",
+            "PYTHONPATH": (
+                f"{self.cfg.install_dir}/services/common:"
+                f"{self.cfg.install_dir}/services"
+            ),
+        })
         result = run_command(
-            command, check=False, capture=False,
-            env=command_environment(self.cfg),
+            [
+                str(venv_python(self.cfg)),
+                str(self.cfg.install_dir / "scripts" / "seed-demo.py"),
+                "--assets", str(self.cfg.sample_assets),
+                "--years", str(self.cfg.sample_years),
+            ],
+            check=False, capture=False, env=environment,
         )
         if result.returncode != 0:
             self.sample_error = f"seed-demo exited with code {result.returncode}"
@@ -2426,7 +2366,6 @@ class Installer:
                 "sample data could not be loaded; the installation itself is "
                 "unaffected and will continue"
             )
-            warn("see the seed output above for the reason")
             self._update_metadata(sample_data={
                 "enabled": True,
                 "assets": self.cfg.sample_assets,
@@ -2444,10 +2383,7 @@ class Installer:
             "loaded": True,
             "loaded_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         })
-        info(
-            "sample data loaded; remove it later with "
-            "uninstall.sh --purge-sample-data"
-        )
+        info("sample data loaded; remove it later with uninstall.sh --purge-sample-data")
 
     # -- verification
 
@@ -2479,11 +2415,6 @@ class Installer:
                 status, body = self._get_json(opener, "/readyz", timeout=5)
             except (urllib.error.URLError, TimeoutError, OSError, ValueError):
                 return False
-            # /readyz reports the four application services plus the database
-            # and backup worker, which the console displays but which do not
-            # decide readiness. Require the application set by name rather
-            # than counting entries, so a new informational service cannot
-            # make a healthy installation fail its verification.
             services = body.get("services") or {}
             required = ("identity", "inventory", "compliance", "reporting")
             return (
@@ -2497,7 +2428,6 @@ class Installer:
         status, health = self._get_json(opener, "/healthz")
         if status != 200 or health.get("status") != "ok":
             raise InstallerError("gateway health endpoint did not report ok")
-        # The sign-in page must be served over the generated TLS certificate.
         request = urllib.request.Request(self.cfg.base_url + "/login", method="GET")
         with opener.open(request, timeout=10) as response:
             if response.status != 200:
@@ -2541,7 +2471,6 @@ class Installer:
                 if isinstance(problem, str):
                     detail += f": {problem}"
                 elif isinstance(problem, list):
-                    # FastAPI validation errors arrive as a list of objects.
                     messages = [
                         item.get("msg", "") for item in problem if isinstance(item, dict)
                     ]
@@ -2558,9 +2487,6 @@ class Installer:
         if me.get("username") != self.cfg.admin_username:
             raise InstallerError("the verified session does not belong to the new administrator")
         if not me.get("must_change_password"):
-            # The bootstrap account must require a password change at first
-            # sign-in. If that flag is missing, the fresh-install invariant is
-            # wrong and the installation should not be declared successful.
             raise InstallerError("the first administrator was not marked for a password change")
         self.admin_created = True
         info(f"administrator '{self.cfg.admin_username}' created and verified")
@@ -2576,19 +2502,37 @@ class Installer:
             raise InstallerError(
                 f"{self.cfg.secrets_dir} is accessible to other users"
             )
-        for name in ("postgres_password", "database_url", "jwt_secret", "service_token"):
+        for name in ("database_url", "jwt_secret", "service_token", "secrets_key"):
             path = self.cfg.secrets_dir / name
             mode = stat.S_IMODE(path.stat().st_mode)
-            if mode & 0o007:
+            if mode & 0o077:
                 raise InstallerError(f"secret file {path} is accessible to other users")
-            if mode & 0o020:
-                raise InstallerError(f"secret file {path} is group-writable")
+            if not path.is_file():
+                raise InstallerError(f"secret file {path} is missing")
+
+    def verify_units(self) -> None:
+        for name in ("patchtrack-migrate.service", *(
+            f"patchtrack@{service}.service" for service in SERVICES
+        ), "patchtrack.target"):
+            result = run_command(
+                ["systemctl", "is-active", name], check=False, capture=True
+            )
+            if result.returncode != 0 or result.stdout.strip() != "active":
+                raise InstallerError(f"{name} is not active")
+        result = run_command(
+            ["systemctl", "is-active", "patchtrack-backup.service"],
+            check=False, capture=True,
+        )
+        if result.returncode != 0 or result.stdout.strip() != "active":
+            raise InstallerError("patchtrack-backup.service is not active")
 
     def verify(self) -> None:
         step("Verifying the installation")
         self.verify_permissions()
         self.wait_for_ready()
         info("HTTPS gateway and all four backend services are healthy")
+        self.verify_units()
+        info("systemd services and the backup worker are active")
         self.create_administrator()
         self.mark_verified()
 
@@ -2596,15 +2540,15 @@ class Installer:
 
     def run(self) -> None:
         self.install_packages()
-        self.start_runtime()
+        self.prepare_database()
         self.create_account()
-        self.prepare_images()
         self.install_files()
-        self.install_systemd_unit()
-        self.build_and_start()
+        self.write_configuration()
+        self.install_systemd_units()
+        self.enable_services()
+        self.start_services()
         self.load_sample_data()
         self.verify()
-        self.activate_systemd_unit()
         self.completed = True
 
     def rollback(self) -> bool:
@@ -2632,249 +2576,29 @@ class Installer:
 
 # ------------------------------------------------------------------------ flow
 
-def config_from_env(args: argparse.Namespace) -> Config:
-    def env(name: str, default: str) -> str:
-        return os.environ.get(name, default)
-
-    cfg = Config()
-    cfg.install_dir = clean_path(env("PATCHTRACK_INSTALL_DIR", str(cfg.install_dir)))
-    cfg.config_dir = clean_path(env("PATCHTRACK_INSTALL_CONFIG_DIR", str(cfg.config_dir)))
-    cfg.service_user = env("PATCHTRACK_INSTALL_SERVICE_USER", cfg.service_user)
-    cfg.bind_address = env("PATCHTRACK_INSTALL_BIND_ADDRESS", cfg.bind_address)
-    port = env("PATCHTRACK_INSTALL_GATEWAY_PORT", str(cfg.gateway_port))
-    try:
-        cfg.gateway_port = int(port, 10)
-    except ValueError:
-        cfg.gateway_port = -1
-    cfg.tls_hostname = env("PATCHTRACK_INSTALL_TLS_HOSTNAME", cfg.tls_hostname)
-    cfg.proxy_url = env("PATCHTRACK_INSTALL_PROXY", cfg.proxy_url)
-    cfg.no_proxy = env("PATCHTRACK_INSTALL_NO_PROXY", cfg.no_proxy)
-    cfg.airgap = bool(args.airgap) or env_bool("PATCHTRACK_INSTALL_AIRGAP")
-    bundle = args.bundle_dir or os.environ.get("PATCHTRACK_INSTALL_BUNDLE_DIR", "")
-    if bundle:
-        cfg.bundle_dir = clean_path(bundle)
-        cfg.airgap = True
-    cfg.admin_username = env("PATCHTRACK_INSTALL_ADMIN_USERNAME", cfg.admin_username)
-    cfg.admin_display_name = env(
-        "PATCHTRACK_INSTALL_ADMIN_DISPLAY_NAME", cfg.admin_display_name
-    )
-    cfg.admin_email = env("PATCHTRACK_INSTALL_ADMIN_EMAIL", cfg.admin_email)
-    cfg.admin_password = os.environ.get("PATCHTRACK_INSTALL_ADMIN_PASSWORD", "")
-    cfg.sample_data = bool(
-        args.sample_data
-        or args.sample_assets is not None
-        or args.sample_years is not None
-    ) or env_bool("PATCHTRACK_INSTALL_SAMPLE_DATA")
-    if args.sample_assets is not None:
-        cfg.sample_assets = args.sample_assets
-    if args.sample_years is not None:
-        cfg.sample_years = args.sample_years
-    for name, attribute in (
-        ("PATCHTRACK_INSTALL_SAMPLE_ASSETS", "sample_assets"),
-        ("PATCHTRACK_INSTALL_SAMPLE_YEARS", "sample_years"),
-    ):
-        value = os.environ.get(name)
-        if value is not None:
-            try:
-                setattr(cfg, attribute, int(value, 10))
-            except ValueError:
-                setattr(cfg, attribute, -1)
-    cfg.runtime = args.runtime or env("PATCHTRACK_INSTALL_RUNTIME", "auto")
-    try:
-        cfg.min_disk_gb = int(env("PATCHTRACK_INSTALL_MIN_DISK_GB", str(cfg.min_disk_gb)))
-        cfg.min_memory_gb = int(env("PATCHTRACK_INSTALL_MIN_MEMORY_GB", str(cfg.min_memory_gb)))
-    except ValueError:
-        cfg.min_disk_gb = -1
-    cfg.allow_permissive = args.allow_permissive
-    cfg.allow_unsupported_os = args.allow_unsupported_os
-    cfg.create_admin = bool(cfg.admin_password)
-    return cfg
-
-
-def prompt_config(cfg: Config, runtime: RuntimeInfo) -> None:
-    print()
-    print(colour("PatchTrack guided installation", "1;1"))
-    print("    Press Enter to accept a value shown in brackets.")
-    cfg.install_dir = clean_path(_ask(
-        "Application directory", str(cfg.install_dir), validate_install_path
-    ))
-    cfg.config_dir = clean_path(_ask(
-        "Configuration directory", str(cfg.config_dir),
-        lambda value: validate_install_path(value, "configuration directory"),
-    ))
-    cfg.service_user = _ask("Service account", cfg.service_user, validate_service_user)
-    cfg.bind_address = _ask(
-        "Address to publish the gateway on (0.0.0.0 = all interfaces)",
-        cfg.bind_address, validate_bind,
-    )
-    cfg.gateway_port = int(_ask("HTTPS gateway port", str(cfg.gateway_port), validate_port))
-    cfg.tls_hostname = _ask(
-        "Hostname or IP for the generated certificate", cfg.tls_hostname, validate_hostname
-    )
-    cfg.proxy_url = _ask(
-        "HTTP(S) proxy for package and image downloads (optional, blank for direct access)",
-        cfg.proxy_url, validate_proxy,
-    )
-    if cfg.proxy_url:
-        cfg.no_proxy = _ask(
-            "Hosts that must bypass the proxy", cfg.no_proxy, validate_no_proxy
-        )
-    cfg.airgap = _ask_yes_no(
-        "Is this host air-gapped (no internet access)?", cfg.airgap
-    )
-    if cfg.airgap:
-        bundle = _ask(
-            "Air-gap bundle directory (blank if the images are already loaded)",
-            str(cfg.bundle_dir) if cfg.bundle_dir else "",
-            validate_bundle_dir,
-        )
-        cfg.bundle_dir = clean_path(bundle) if bundle else None
-    else:
-        cfg.bundle_dir = None
-    print("    The first administrator is created now so the installation can be verified.")
-    cfg.create_admin = _ask_yes_no("Create the first administrator?", True)
-    if cfg.create_admin:
-        cfg.admin_username = _ask("Administrator username", cfg.admin_username, validate_admin_username)
-        cfg.admin_display_name = _ask(
-            "Administrator display name", cfg.admin_display_name,
-            lambda value: None if len(value) <= 200 else "must be at most 200 characters",
-        )
-        cfg.admin_email = _ask(
-            "Administrator email (optional)", cfg.admin_email, validate_email
-        )
-        cfg.admin_password = _ask_password()
-    else:
-        cfg.admin_password = ""
-
-    print("    Sample data is synthetic: it exercises the console and reports before")
-    print("    the integrations are connected, and can be removed later without")
-    print("    uninstalling PatchTrack (uninstall.sh --purge-sample-data).")
-    cfg.sample_data = _ask_yes_no(
-        "Load synthetic sample data for evaluation?", cfg.sample_data
-    )
-    if cfg.sample_data:
-        cfg.sample_assets = int(_ask(
-            "Sample servers", str(cfg.sample_assets), validate_sample_assets
-        ))
-        cfg.sample_years = int(_ask(
-            "Years of sample history", str(cfg.sample_years), validate_sample_years
-        ))
-
-    if runtime.docker_ready and runtime.podman_ready and cfg.runtime == "auto":
-        choice = _ask("Container runtime (docker or podman)", "docker",
-                      lambda value: None if value in ("docker", "podman") else "choose docker or podman")
-        cfg.runtime = choice
-
-
-def choose_runtime(cfg: Config, runtime: RuntimeInfo, assume_yes: bool) -> RuntimePlan:
-    requested = cfg.runtime
-    if requested == "auto":
-        if runtime.docker_ready:
-            requested = "docker"
-        elif runtime.podman_ready:
-            requested = "podman"
-        else:
-            requested = "docker"
-
-    if requested == "docker":
-        if runtime.docker_ready:
-            return RuntimePlan("docker", install_packages=False)
-        if assume_yes or _ask_yes_no(
-            "Docker Engine and Compose v2 are not installed. Install them with dnf?", True
-        ):
-            return RuntimePlan(
-                "docker", install_packages=True,
-                packages=["docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin"],
-            )
-        raise UserCancelled("container runtime installation was declined")
-
-    if requested == "podman":
-        if runtime.podman_ready:
-            return RuntimePlan("podman", install_packages=False)
-        if assume_yes or _ask_yes_no(
-            "Podman or podman-compose is not installed. Install them with dnf?", True
-        ):
-            return RuntimePlan("podman", install_packages=True,
-                               packages=["podman", "podman-compose"])
-        raise UserCancelled("container runtime installation was declined")
-
-    raise InstallerError("runtime must be auto, docker or podman")
-
-
-def validate_config(cfg: Config) -> List[str]:
-    problems = []
-    for label, path in (
-        ("application directory", str(cfg.install_dir)),
-        ("configuration directory", str(cfg.config_dir)),
-    ):
-        problem = validate_install_path(path, label)
-        if problem:
-            problems.append(problem)
-    if cfg.config_dir == cfg.install_dir:
-        problems.append("application and configuration directories must differ")
-    elif paths_overlap(cfg.install_dir, cfg.config_dir):
-        problems.append(
-            "application and configuration directories must not contain each other"
-        )
-    for label, value, validator in (
-        ("service account", cfg.service_user, validate_service_user),
-        ("bind address", cfg.bind_address, validate_bind),
-        ("gateway port", str(cfg.gateway_port), validate_port),
-        ("TLS hostname", cfg.tls_hostname, validate_hostname),
-        ("proxy URL", cfg.proxy_url, validate_proxy),
-        ("proxy bypass list", cfg.no_proxy, validate_no_proxy),
-        ("air-gap bundle directory", str(cfg.bundle_dir or ""), validate_bundle_dir),
-        ("administrator username", cfg.admin_username, validate_admin_username),
-        ("administrator email", cfg.admin_email, validate_email),
-    ):
-        problem = validator(value)
-        if problem:
-            problems.append(f"{label} {problem}")
-    if cfg.bundle_dir and (
-        paths_overlap(cfg.bundle_dir, cfg.install_dir)
-        or paths_overlap(cfg.bundle_dir, cfg.config_dir)
-    ):
-        problems.append(
-            "air-gap bundle directory must not overlap the application or "
-            "configuration directory"
-        )
-    if cfg.create_admin and not (MIN_PASSWORD <= len(cfg.admin_password) <= MAX_PASSWORD):
-        problems.append(
-            f"administrator password must be {MIN_PASSWORD}-{MAX_PASSWORD} characters"
-        )
-    if cfg.runtime not in ("auto", "docker", "podman"):
-        problems.append("runtime must be auto, docker or podman")
-    if cfg.sample_data:
-        for label, value, validator in (
-            ("sample server count", str(cfg.sample_assets), validate_sample_assets),
-            ("sample history years", str(cfg.sample_years), validate_sample_years),
-        ):
-            problem = validator(value)
-            if problem:
-                problems.append(f"{label} {problem}")
-    if cfg.min_disk_gb < 1 or cfg.min_memory_gb < 1:
-        problems.append("minimum disk and memory must be at least 1")
-    return problems
-
-
-def summary(cfg: Config, plan: RuntimePlan) -> None:
+def summary(cfg: Config) -> None:
     print()
     print(colour("Installation summary", "1;1"))
+    print(f"    Version               : {cfg.version}")
     print(f"    Application directory : {cfg.install_dir}")
     print(f"    Configuration         : {cfg.config_dir}")
+    print(f"    Data                  : {cfg.data_dir}")
+    print(f"    Virtualenv            : {cfg.venv_dir}")
     print(f"    Service account       : {cfg.service_user}")
-    print(f"    Runtime               : {plan.label}")
-    print(f"    Gateway               : {cfg.bind_address}:{cfg.gateway_port} (HTTPS)")
-    print(f"    Certificate for       : {cfg.tls_hostname}")
-    print(f"    Internet proxy        : {display_proxy(cfg.proxy_url)}")
-    if cfg.proxy_url:
-        print(f"    Proxy bypass          : {cfg.no_proxy}")
-    if cfg.airgap:
-        print(f"    Air-gap bundle        : {cfg.bundle_dir or 'images already loaded'}")
+    print(f"    Database              : "
+          + ("external URL" if cfg.database_url
+             else f"local {cfg.db_name} as role {cfg.db_role}"))
+    print(f"    Gateway bind          : {cfg.bind_address}:{cfg.gateway_port}")
+    print(f"    Proxy                 : {display_proxy(cfg.proxy_url)}")
+    print(f"    Installation mode     : {'offline' if cfg.offline else 'online'}")
+    if cfg.wheelhouse:
+        print(f"    Wheelhouse            : {cfg.wheelhouse}")
+    if cfg.rpm_dir:
+        print(f"    Offline RPM directory : {cfg.rpm_dir}")
+    if cfg.create_admin:
+        print(f"    First administrator   : {cfg.admin_username}")
     else:
-        print("    Network access        : online")
-    print(f"    Administrator         : "
-          f"{cfg.admin_username if cfg.create_admin else 'not created (web form at first sign-in)'}")
+        print("    First administrator   : created at first sign-in")
     if cfg.sample_data:
         print(f"    Sample data           : {cfg.sample_assets} servers, "
               f"{cfg.sample_years} years (synthetic)")
@@ -2887,7 +2611,7 @@ def summary(cfg: Config, plan: RuntimePlan) -> None:
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="install.sh",
-        description="Guided PatchTrack installation with preflight checks and automatic rollback.",
+        description="Guided native PatchTrack installation with preflight checks and automatic rollback.",
     )
     parser.add_argument(
         "--check", action="store_true",
@@ -2901,24 +2625,46 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--runtime", choices=("auto", "docker", "podman"), default=None,
-        help="container runtime to use (default: auto)",
-    )
-    parser.add_argument(
-        "--airgap", action="store_true",
+        "--offline", action="store_true",
         help=(
-            "air-gapped installation: skip registry checks, load images from "
-            "--bundle-dir and do not add a remote Docker repository"
+            "offline installation: do not probe the network; install Python "
+            "wheels from --wheelhouse and rely on the host's local dnf repository"
         ),
     )
     parser.add_argument(
-        "--bundle-dir", default=None, metavar="PATH",
-        help="directory containing the verified air-gap bundle (implies --airgap)",
+        "--wheelhouse", default=None, metavar="PATH",
+        help=(
+            "directory containing the wheels from deploy/requirements "
+            "(implies --offline); Satellite supplies RPMs, not Python wheels"
+        ),
+    )
+    parser.add_argument(
+        "--rpm-dir", default=None, metavar="PATH",
+        help=(
+            "directory containing the offline bundle's RPMs (implies --offline); "
+            "installs them with every dnf repository disabled. Omit it on a "
+            "Satellite-connected host that has the required repositories"
+        ),
+    )
+    parser.add_argument(
+        "--database-url", default=None, metavar="URL",
+        help=(
+            "use an external PostgreSQL database instead of creating a local "
+            "cluster; must be a postgresql+psycopg:// URL"
+        ),
+    )
+    parser.add_argument(
+        "--db-name", default=None, metavar="NAME",
+        help=f"local database name (default: {DEFAULT_DB_NAME})",
+    )
+    parser.add_argument(
+        "--db-role", default=None, metavar="ROLE",
+        help=f"local database role (default: {DEFAULT_DB_ROLE})",
     )
     parser.add_argument(
         "--sample-data", action="store_true",
         help=(
-            "load synthetic sample inventory and history after the stack starts, "
+            "load synthetic sample inventory and history after the services start, "
             "so the console and reports can be evaluated before the integrations "
             "are connected"
         ),
@@ -2939,30 +2685,32 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--allow-unsupported-os", action="store_true",
         help="skip the RHEL/Rocky 9 and architecture requirements",
     )
-    return parser.parse_args(argv)
+    parsed = parser.parse_args(argv)
+    if parsed.database_url:
+        # An explicit URL is the external-database choice; the other flags are
+        # then only used to describe the installation.
+        pass
+    return parsed
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     cfg = config_from_env(args)
-    runtime = detect_runtime()
+    if args.database_url:
+        cfg.database_url = args.database_url
+    if args.db_name:
+        cfg.db_name = args.db_name
+    if args.db_role:
+        cfg.db_role = args.db_role
 
     if args.check:
-        if cfg.runtime == "podman" or (
-            cfg.runtime == "auto" and not runtime.docker_ready and runtime.podman_ready
-        ):
-            plan = RuntimePlan("podman", install_packages=not runtime.podman_ready)
-        elif cfg.runtime == "docker":
-            plan = RuntimePlan("docker", install_packages=not runtime.docker_ready)
-        else:
-            plan = RuntimePlan("docker", install_packages=not runtime.docker_ready)
         print(colour("PatchTrack preflight checks", "1;1"))
         problems = validate_config(cfg)
         if problems:
             for problem in problems:
                 error(problem)
             return 1
-        failures, warnings = print_checks(collect_preflight(cfg, runtime, plan))
+        failures, warnings = print_checks(collect_preflight(cfg))
         print()
         if failures:
             error(
@@ -2984,7 +2732,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             error("interactive input is unavailable; use --yes with PATCHTRACK_INSTALL_* variables")
             return 2
         try:
-            prompt_config(cfg, runtime)
+            prompt_config(cfg)
         except (UserCancelled, KeyboardInterrupt) as exc:
             print()
             if str(exc):
@@ -3001,13 +2749,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             error(problem)
         return 2
 
-    try:
-        plan = choose_runtime(cfg, runtime, assume_yes=args.yes)
-    except UserCancelled as exc:
-        error(str(exc))
-        return 2
-
-    checks = collect_preflight(cfg, runtime, plan)
+    checks = collect_preflight(cfg)
     print()
     print(colour("Preflight checks", "1;1"))
     failures, warnings = print_checks(checks)
@@ -3025,12 +2767,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "installation may still work if mirrors or caches are available."
         )
 
-    summary(cfg, plan)
+    summary(cfg)
     if not args.yes and not _ask_yes_no("Proceed with the installation?", True):
         info("Installation cancelled; nothing has been changed.")
         return 0
 
-    installer = Installer(cfg, plan)
+    installer = Installer(cfg)
 
     def _terminate(signum, frame):  # noqa: ANN001
         raise KeyboardInterrupt
@@ -3061,26 +2803,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     print()
-    print(colour("PatchTrack is installed and verified.", "1;32"))
-    print(f"    Open: {cfg.public_url}")
-    if cfg.create_admin:
-        print(f"    Administrator: {cfg.admin_username}")
-        print("    You will be asked to change that password at first sign-in.")
-    else:
-        print("    No administrator exists yet; use the one-time form on the sign-in page.")
-    if installer.sample_loaded:
-        print(f"    Sample data: {cfg.sample_assets} synthetic servers with "
-              f"{cfg.sample_years} years of history.")
-        print("    Remove it later with: sudo ./uninstall.sh --purge-sample-data")
-    elif cfg.sample_data:
-        print("    Sample data was requested but was not loaded; see the warning above.")
-    print("    The certificate is self-signed until an administrator uploads the organisation's")
-    print("    certificate at Settings → HTTPS certificate.")
-    print(f"    Configuration: {cfg.env_file}")
-    print(f"    Secrets:       {cfg.secrets_dir}")
-    print(f"    Start/stop:   sudo systemctl start|stop|restart {SYSTEMD_SERVICE_NAME}")
-    print(f"    Status:       sudo systemctl status {SYSTEMD_SERVICE_NAME}")
-    print(f"    Logs:         sudo journalctl -u {SYSTEMD_SERVICE_NAME} -f")
+    print(colour("Installation complete.", "1;32"))
+    print(f"    Open {cfg.public_url} and sign in.")
+    print(f"    Manage the application with: systemctl start|stop|restart patchtrack")
+    print(f"    Follow the log with: journalctl -u 'patchtrack@*' -f")
     return 0
 
 

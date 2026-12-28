@@ -11,15 +11,14 @@ Each PatchTrack service exposes Prometheus metrics at `/metrics`:
 The `route` label is the **template** (`/servers/{server_id}`), never the raw
 path, so URL values cannot create unbounded series.
 
-## Start the bundled Prometheus
+## Start Prometheus
 
-```bash
-docker compose --profile monitoring up -d prometheus
-```
-
-It listens on `127.0.0.1:9090` and evaluates `alerts.yml`. To deliver alerts,
-add your Alertmanager endpoint under `alerting:` in `prometheus.yml` and reload
-the container. Do not expose Prometheus or the service ports to untrusted
+Prometheus is not part of the PatchTrack application units. Install it from
+the distribution or run it as a separate service, and point it at
+`deploy/monitoring/prometheus.yml` and `alerts.yml`. It listens on
+`127.0.0.1:9090` and scrapes the four backends on loopback. To deliver alerts,
+add your Alertmanager endpoint under `alerting:` in `prometheus.yml` and
+reload Prometheus. Do not expose Prometheus or the backend ports to untrusted
 networks: the metrics endpoint has no authentication by design, because a
 scraper has no user session.
 

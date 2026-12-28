@@ -18,7 +18,7 @@ in the integration configuration.
 | Endpoint | `https://sccm-reporting.example.com` (the facade root) |
 | API path | `extra.api_path` (default `/SMS_REST/DeviceCompliance`) |
 | Auth | Bearer token from the organisation's approved credential process (`secret_ref`) |
-| TLS | `verify_tls=true`; SCCM's certificate must be issued by a CA the container trusts |
+| TLS | `verify_tls=true`; SCCM's certificate must be issued by a CA the host trusts |
 | Page size | `page_size` (default 200) via `$top` |
 | Pagination | `$skip` until a short page is returned (hard cap 1,000,000 rows) |
 
@@ -161,7 +161,7 @@ PATCH /api/inventory/integrations/sccm
 
 ## Verification checklist
 
-1. From inside the inventory container, fetch one page of the facade with the
+1. From the PatchTrack host (as the inventory service account), fetch one page of the facade with the
    same token (`-H "Authorization: Bearer …"`) and confirm the shape matches
    the contract above. Pointing this at the native `AdminService` returns 401
    or 404 by design.

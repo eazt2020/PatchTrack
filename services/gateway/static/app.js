@@ -3306,8 +3306,9 @@ async function renderBackups() {
   if (!worker.available) {
     flash.appendChild(alert("warn",
       "The backup worker is not reporting a heartbeat. A requested backup "
-      + "stays queued until it runs. Check that the backup container is up "
-      + "(`docker compose ps backup` and its logs)."));
+      + "stays queued until it runs. Check that the backup service is up "
+      + "(`systemctl status patchtrack-backup` and `journalctl -u "
+      + "patchtrack-backup`)."));
   }
   if (job && !job.enabled) {
     flash.appendChild(alert("warn",

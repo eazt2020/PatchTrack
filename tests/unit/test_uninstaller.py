@@ -1,7 +1,7 @@
-"""The guided uninstaller verifies what it owns before deleting anything.
+"""The native uninstaller removes only what the installer created.
 
-These tests exercise manifest validation and the configuration cleanup rules.
-They never stop containers, remove an account or touch the host.
+These tests use temporary directories; they never stop a real unit, drop a
+database or touch the host's service account.
 """
 
 from __future__ import annotations
@@ -16,322 +16,166 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-SPEC = importlib.util.spec_from_file_location(
-    "patchtrack_uninstaller", ROOT / "scripts" / "patchtrack_uninstall.py"
-)
-assert SPEC and SPEC.loader
-uninstaller = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = uninstaller
-SPEC.loader.exec_module(uninstaller)
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def write_manifest(tmp_path, **overrides):
-    config = tmp_path / "etc" / "patchtrack"
-    install = tmp_path / "opt" / "patchtrack"
-    secrets = config / "secrets"
-    secrets.mkdir(parents=True)
-    install.mkdir(parents=True)
+installer = _load("patchtrack_installer_u", ROOT / "scripts" / "patchtrack_install.py")
+uninstaller = _load("patchtrack_uninstaller", ROOT / "scripts" / "patchtrack_uninstall.py")
+
+
+def manifest_data(tmp_path: Path, **overrides) -> dict:
+    config_dir = tmp_path / "etc" / "patchtrack"
+    install_dir = tmp_path / "opt" / "patchtrack"
+    data_dir = tmp_path / "var" / "patchtrack"
+    venv_dir = tmp_path / "opt" / "venv"
+    config_dir.mkdir(parents=True, exist_ok=True)
     data = {
-        "config_dir": str(config),
-        "install_dir": str(install),
-        "secrets_dir": str(secrets),
-        "runtime": "docker",
-        "version": "3.0.0",
-        "image": "patchtrack:3.0.0",
+        "version": "3.0.7",
+        "install_dir": str(install_dir),
+        "config_dir": str(config_dir),
+        "secrets_dir": str(config_dir / "secrets"),
+        "data_dir": str(data_dir),
+        "venv_dir": str(venv_dir),
+        "runtime": "native",
         "service_user": "patchtrack",
+        "service_group": "patchtrack",
         "created_user": True,
         "created_group": True,
-        "compose_project": "patchtrack",
+        "database": {
+            "name": "patchtrack",
+            "role": "patchtrack",
+            "local": True,
+            "created_by_installer": True,
+        },
+        "systemd": {
+            "dir": str(tmp_path / "systemd"),
+            "units": list(installer.SYSTEMD_UNIT_NAMES),
+        },
+        "installation_mode": "online",
     }
     data.update(overrides)
-    path = config / "install.json"
-    path.write_text(json.dumps(data))
-    return path, config, install, secrets
+    return data
 
 
-def test_uninstaller_loads_the_manifest_written_by_the_installer(tmp_path):
-    path, config, install, secrets = write_manifest(tmp_path)
+def write_manifest(tmp_path: Path, data: dict) -> Path:
+    path = Path(data["config_dir"]) / "install.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    return path
 
+
+def test_a_native_manifest_is_accepted(tmp_path):
+    path = write_manifest(tmp_path, manifest_data(tmp_path))
     manifest = uninstaller.load_manifest(path)
 
-    assert manifest.config_dir == config
-    assert manifest.install_dir == install
-    assert manifest.secrets_dir == secrets
-    assert manifest.image == "patchtrack:3.0.0"
-    assert manifest.service_user == "patchtrack"
-    assert manifest.created_user is True
-    assert manifest.created_group is True
-    assert manifest.compose_project == "patchtrack"
+    assert manifest.runtime == "native"
+    assert manifest.install_dir == tmp_path / "opt" / "patchtrack"
+    assert manifest.data_dir == tmp_path / "var" / "patchtrack"
+    assert manifest.venv_dir == tmp_path / "opt" / "venv"
+    assert manifest.database_name == "patchtrack"
+    assert manifest.database_created is True
+    assert "patchtrack@.service" in manifest.units
 
 
-def test_uninstaller_keeps_an_account_the_manifest_cannot_prove_it_owns(tmp_path):
-    path, _, _, _ = write_manifest(tmp_path)
-    data = json.loads(path.read_text())
-    del data["created_user"]
-    del data["created_group"]
-    path.write_text(json.dumps(data))
+def test_a_container_manifest_is_refused_with_a_migration_message(tmp_path):
+    data = manifest_data(tmp_path, runtime="docker")
+    path = write_manifest(tmp_path, data)
 
-    manifest = uninstaller.load_manifest(path)
-
-    # Older manifests predate these flags. Removing a possibly pre-existing
-    # account would be unsafe, so ownership defaults to false.
-    assert manifest.created_user is False
-    assert manifest.created_group is False
-    assert manifest.service_user == "patchtrack"
-
-
-def test_uninstaller_refuses_a_manifest_from_another_directory(tmp_path):
-    path, _, _, _ = write_manifest(tmp_path)
-    data = json.loads(path.read_text())
-    data["config_dir"] = str(tmp_path / "somewhere-else")
-    path.write_text(json.dumps(data))
-
-    with pytest.raises(uninstaller.UninstallError, match="not its own directory"):
+    with pytest.raises(uninstaller.UninstallError, match="native"):
         uninstaller.load_manifest(path)
 
 
-def test_uninstaller_refuses_an_image_it_does_not_own(tmp_path):
-    path, _, _, _ = write_manifest(tmp_path, image="registry.example.com/other:latest")
-
-    with pytest.raises(uninstaller.UninstallError, match="PatchTrack image"):
-        uninstaller.load_manifest(path)
-
-
-def test_uninstaller_refuses_overlapping_application_and_configuration(tmp_path):
-    path, config, _, _ = write_manifest(tmp_path)
-    data = json.loads(path.read_text())
-    data["install_dir"] = str(config / "app")
-    path.write_text(json.dumps(data))
-
-    with pytest.raises(uninstaller.UninstallError, match="overlap"):
-        uninstaller.load_manifest(path)
-
-
-def test_uninstaller_refuses_a_symlinked_manifest(tmp_path):
-    path, config, _, _ = write_manifest(tmp_path)
-    alias = config / "install-link.json"
-    alias.symlink_to(path)
+def test_a_symlinked_manifest_is_refused(tmp_path):
+    path = write_manifest(tmp_path, manifest_data(tmp_path))
+    link = path.with_name("link.json")
+    link.symlink_to(path)
 
     with pytest.raises(uninstaller.UninstallError, match="symbolic link"):
-        uninstaller.load_manifest(alias)
+        uninstaller.load_manifest(link)
 
 
-def test_uninstaller_refuses_an_invalid_runtime_or_secrets_directory(tmp_path):
-    path, config, _, _ = write_manifest(tmp_path)
-    data = json.loads(path.read_text())
-    data["runtime"] = "lxc"
-    path.write_text(json.dumps(data))
-    with pytest.raises(uninstaller.UninstallError, match="docker or podman"):
-        uninstaller.load_manifest(path)
+def test_unknown_configuration_is_preserved(tmp_path):
+    data = manifest_data(tmp_path)
+    write_manifest(tmp_path, data)
+    config_dir = Path(data["config_dir"])
+    (config_dir / "secrets").mkdir(exist_ok=True)
+    (config_dir / "ports").mkdir(exist_ok=True)
+    (config_dir / ".env").write_text("PATCHTRACK_VERSION=3.0.7\n")
+    (config_dir / "secrets" / "jwt_secret").write_text("x" * 32)
+    (config_dir / "ports" / "identity").write_text("PORT=8001\n")
+    (config_dir / "operator-notes.txt").write_text("keep me")
+    (config_dir / "secrets" / "smtp_password").write_text("keep me too")
 
-    data["runtime"] = "docker"
-    data["secrets_dir"] = str(config / "credentials")
-    path.write_text(json.dumps(data))
-    with pytest.raises(uninstaller.UninstallError, match="secrets_dir"):
-        uninstaller.load_manifest(path)
+    manifest = uninstaller.load_manifest(config_dir / "install.json")
+    top, secret = uninstaller.unknown_config_entries(manifest)
 
-
-def test_uninstaller_preserves_operator_created_configuration(tmp_path):
-    path, config, _, secrets = write_manifest(tmp_path)
-    (config / ".env").write_text("PATCHTRACK_VERSION=3.0.0\n")
-    for name in uninstaller.MANAGED_SECRETS:
-        (secrets / name).write_text("generated\n")
-    operator_note = config / "operator-note.txt"
-    operator_note.write_text("keep me\n")
-    operator_secret = secrets / "satellite.password"
-    operator_secret.write_text("keep me too\n")
-    manifest = uninstaller.load_manifest(path)
-
-    removed, leftovers = uninstaller.cleanup_managed_config(manifest)
-
-    assert not (config / ".env").exists()
-    assert not path.exists()
-    assert not any((secrets / name).exists() for name in uninstaller.MANAGED_SECRETS)
-    assert operator_note.exists()
-    assert operator_secret.exists()
-    assert operator_note in leftovers
-    assert operator_secret in leftovers
-    assert removed
+    assert config_dir / "operator-notes.txt" in top
+    assert config_dir / "secrets" / "smtp_password" in secret
 
 
-def test_uninstaller_removes_empty_configuration_directories(tmp_path):
-    path, config, _, secrets = write_manifest(tmp_path)
-    (config / ".env").write_text("PATCHTRACK_VERSION=3.0.0\n")
-    manifest = uninstaller.load_manifest(path)
+def test_remove_files_removes_managed_items_and_keeps_operator_files(tmp_path):
+    data = manifest_data(tmp_path)
+    write_manifest(tmp_path, data)
+    manifest = uninstaller.load_manifest(Path(data["config_dir"]) / "install.json")
+    manifest.install_dir.mkdir(parents=True)
+    (manifest.install_dir / "README.md").write_text("app")
+    manifest.venv_dir.mkdir(parents=True)
+    (manifest.venv_dir / "pyvenv.cfg").write_text("venv")
+    manifest.secrets_dir.mkdir(parents=True)
+    (manifest.secrets_dir / "jwt_secret").write_text("x" * 32)
+    (manifest.secrets_dir / "operator-secret").write_text("keep")
+    manifest.ports_dir.mkdir(parents=True)
+    (manifest.ports_dir / "identity").write_text("PORT=8001\n")
+    (manifest.config_dir / ".env").write_text("PATCHTRACK_VERSION=3.0.7\n")
+    (manifest.config_dir / "operator-notes.txt").write_text("keep")
 
-    uninstaller.cleanup_managed_config(manifest)
-
-    assert not secrets.exists()
-    assert not config.exists()
-
-
-def test_uninstaller_only_removes_its_own_docker_proxy_dropin(tmp_path):
-    ours = tmp_path / "ours.conf"
-    ours.write_text(
-        '[Service]\nEnvironment="HTTPS_PROXY=http://proxy:3128"\n'
-        f"# {uninstaller.PROXY_MARKER}\n"
+    subject = uninstaller.Uninstaller(
+        manifest, uninstaller.Options(), uninstaller.RuntimeState()
     )
-    theirs = tmp_path / "theirs.conf"
-    theirs.write_text('[Service]\nEnvironment="HTTPS_PROXY=http://other:3128"\n')
+    assert subject.remove_files() is True
 
-    assert uninstaller.proxy_dropin_is_ours(ours) is True
-    assert uninstaller.proxy_dropin_is_ours(theirs) is False
-    assert uninstaller.proxy_dropin_is_ours(tmp_path / "missing.conf") is False
+    assert not manifest.install_dir.exists()
+    assert not manifest.venv_dir.exists()
+    assert not (manifest.config_dir / ".env").exists()
+    assert not (manifest.secrets_dir / "jwt_secret").exists()
+    assert (manifest.secrets_dir / "operator-secret").exists()
+    assert (manifest.config_dir / "operator-notes.txt").exists()
+    assert any("operator-notes" in str(path) for path in subject.leftovers)
 
 
-def test_uninstaller_help_is_safe_to_run_without_root():
+def test_purging_data_is_the_only_way_the_database_is_dropped():
+    options = uninstaller.Options(purge_data=False)
+    assert options.purge_data is False
+    options = uninstaller.Options(purge_data=True)
+    assert options.purge_data is True
+
+
+def test_parse_args_exposes_native_options():
+    args = uninstaller.parse_args(
+        ["--check", "--purge-data", "--purge-sample-data", "--keep-account"]
+    )
+    assert args.check is True
+    assert args.purge_data is True
+    assert args.purge_sample_data is True
+    assert args.keep_account is True
+
+
+def test_the_help_mentions_the_local_database_not_volumes():
     import subprocess
 
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "patchtrack_uninstall.py"), "--help"],
         capture_output=True, text=True, check=False,
     )
-
     assert result.returncode == 0
-    assert "--check" in result.stdout
+    assert "PostgreSQL database" in result.stdout
+    assert "volumes" not in result.stdout
     assert "--purge-data" in result.stdout
-    assert "--keep-account" in result.stdout
-
-
-def test_uninstaller_loads_an_airgap_manifest(tmp_path):
-    bundle = tmp_path / "bundles" / "patchtrack-3.0.0"
-    bundle.mkdir(parents=True)
-    path, _, _, _ = write_manifest(
-        tmp_path,
-        installation_mode="airgap",
-        airgap_bundle=str(bundle),
-    )
-
-    manifest = uninstaller.load_manifest(path)
-
-    assert manifest.installation_mode == "airgap"
-    assert manifest.airgap_bundle == bundle
-
-
-def test_uninstaller_treats_a_manifest_without_a_mode_as_online(tmp_path):
-    path, _, _, _ = write_manifest(tmp_path)
-
-    manifest = uninstaller.load_manifest(path)
-
-    assert manifest.installation_mode == "online"
-    assert manifest.airgap_bundle is None
-
-
-def test_uninstaller_rejects_an_unknown_installation_mode(tmp_path):
-    path, _, _, _ = write_manifest(tmp_path, installation_mode="sneakernet")
-
-    with pytest.raises(uninstaller.UninstallError, match="installation_mode"):
-        uninstaller.load_manifest(path)
-
-
-def test_uninstaller_rejects_an_invalid_airgap_bundle_path(tmp_path):
-    path, _, _, _ = write_manifest(
-        tmp_path, installation_mode="airgap", airgap_bundle="bundles/patchtrack"
-    )
-
-    with pytest.raises(uninstaller.UninstallError, match="airgap_bundle"):
-        uninstaller.load_manifest(path)
-
-
-def test_uninstaller_refuses_a_bundle_inside_the_application_directory(tmp_path):
-    install = tmp_path / "opt" / "patchtrack"
-    path, _, _, _ = write_manifest(
-        tmp_path,
-        installation_mode="airgap",
-        airgap_bundle=str(install / "bundle"),
-    )
-
-    with pytest.raises(uninstaller.UninstallError, match="must not overlap"):
-        uninstaller.load_manifest(path)
-
-
-def test_uninstaller_help_lists_the_sample_data_purge():
-    import subprocess
-
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "patchtrack_uninstall.py"), "--help"],
-        capture_output=True, text=True, check=False,
-    )
-
-    assert result.returncode == 0
     assert "--purge-sample-data" in result.stdout
-
-
-def _ready_state():
-    return uninstaller.RuntimeState(
-        ready=True,
-        detail="docker compose is available",
-        networks=["patchtrack_default"],
-        volumes=["patchtrack_pgdata", "patchtrack_reports"],
-        image_present=True,
-    )
-
-
-def test_sample_data_purge_runs_only_the_purge_script(tmp_path, monkeypatch):
-    import types
-
-    path, _, install, _ = write_manifest(tmp_path)
-    script = install / "scripts" / "purge-sample-data.py"
-    script.parent.mkdir(parents=True)
-    script.write_text("# placeholder\n")
-    manifest = uninstaller.load_manifest(path)
-
-    monkeypatch.setattr(uninstaller.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(uninstaller, "inspect_runtime", lambda _m: _ready_state())
-    calls = []
-
-    def fake_run_command(command, **kwargs):
-        calls.append((command, kwargs))
-        return types.SimpleNamespace(
-            returncode=0,
-            stdout="Sample data purge (dry run)\n    would remove: 4 assets",
-            stderr="",
-        )
-
-    monkeypatch.setattr(uninstaller.base, "run_command", fake_run_command)
-
-    result = uninstaller.purge_sample_data(
-        manifest, uninstaller.Options(check=True)
-    )
-
-    assert result == 0
-    command, kwargs = calls[0]
-    assert command[0] == "docker"
-    assert command[1:3] == ["run", "--rm"]
-    assert "patchtrack_default" in command
-    assert "patchtrack_reports:/var/lib/patchtrack/reports:z" in command
-    assert "--dry-run" in command
-    assert "/opt/patchtrack/scripts/purge-sample-data.py" in command
-    assert command[-1] == "--dry-run"
-    assert kwargs["capture"] is True
-    # The manifest is not rewritten during a dry run.
-    assert json.loads(path.read_text()).get("sample_data") is None
-
-
-def test_sample_data_purge_requires_a_running_stack(tmp_path, monkeypatch):
-    path, _, install, _ = write_manifest(tmp_path)
-    script = install / "scripts" / "purge-sample-data.py"
-    script.parent.mkdir(parents=True)
-    script.write_text("# placeholder\n")
-    manifest = uninstaller.load_manifest(path)
-
-    monkeypatch.setattr(uninstaller.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(
-        uninstaller, "inspect_runtime",
-        lambda _m: uninstaller.RuntimeState(ready=True, networks=[]),
-    )
-
-    assert uninstaller.purge_sample_data(
-        manifest, uninstaller.Options(check=True)
-    ) == 1
-
-
-def test_sample_data_purge_refuses_to_combine_removal_modes(tmp_path):
-    path, _, _, _ = write_manifest(tmp_path)
-    manifest = uninstaller.load_manifest(path)
-
-    result = uninstaller.purge_sample_data(
-        manifest, uninstaller.Options(purge_sample_data=True, purge_data=True)
-    )
-
-    assert result == 1

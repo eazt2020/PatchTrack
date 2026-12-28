@@ -119,7 +119,7 @@ mark.
 These are edited at **Administration → Settings → Report branding** and read
 by `services/reporting/app/service.py::build_context`. The logo is stored in
 the database, not on a local path, so every reporting replica renders the same
-cover and replacing a container cannot lose it. Uploads are limited to 1 MB and
+cover and reinstalling the application cannot lose it. Uploads are limited to 1 MB and
 the server verifies the image signature; a file that is not truly a PNG or JPEG
 is rejected. A save that omits the logo keeps it, and removal is explicit
 (`remove_logo`).

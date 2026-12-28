@@ -25,7 +25,7 @@ check that verifies it. Status meanings:
 | BR-11 Roles | `patchtrack_common/security.py`; `require_permission` on every route | `test_security.py` | Implemented + tested |
 | BR-12 Audit | `patchtrack_common/audit.py`; `shared.audit_events` + trigger; configurable retention in `shared.app_settings` | `test_reconciliation.py` append-only test; `test_audit_retention.py` for the window, purge and range guard | Implemented + tested |
 | BR-13 Integrations explicit | migration 006 (disabled rows); `inventory /integrations` | Schema review; `test_secrets.py` | Implemented + tested |
-| BR-14 Portability | `deploy/container/*` (UBI9), `docker-compose.yml` | Not executed here (no Docker) | Implemented, environment-dependent |
+| BR-14 Portability | Native release archive, `deploy/systemd/*`, `deploy/requirements/*` | Unit tests; target-host install pending | Implemented, environment-dependent |
 
 ## Constraints
 
@@ -35,7 +35,7 @@ check that verifies it. Status meanings:
 | C-2 Do not record secrets | `audit.scrub` denylist; no request bodies stored | `test_security.py`; `audit.py` |
 | C-3 No production credentials in source control | `.env` gitignored; `secret_ref` accepts references only | `secrets.validate_reference`; `test_secrets.py` |
 | C-4 Never disable TLS verification | `verify_tls` defaults true; plain HTTP requires an explicit, audited opt-out; external `sslmode` requires TLS | `inventory /integrations/{key}`; `test_secrets.py` |
-| C-5 SELinux not required to be disabled | `:Z` mounts; no `setenforce` anywhere; troubleshooting documents the correct fix | `docker-compose.yml`; `troubleshooting.md` |
+| C-5 SELinux not required to be disabled | Standard `var_lib_t` data directories; no `setenforce` anywhere; troubleshooting documents the correct fix | `deploy/systemd/*`; `troubleshooting.md` |
 | C-6 SSH is never assumed or unmanaged | Solaris SSH is opt-in per target, key-only, forced-command, with a pinned SHA-256 host key; no other connector opens SSH | `connectors/solaris_ssh.py` (`_PinnedHostKey`, `ParamikoExecutor`); `test_solaris_ssh.py` |
 | C-7 No silent wrong association | `sync.match_asset` returns `(None, "ambiguous")`; conflicts table | `test_reconciliation.py` ambiguity test |
 | C-8 No silent report replacement | `generate_report` returns early when completed; partial unique index; retry renders the same snapshot | `test_report_pdf.py` determinism; `reporting/reports` constraints |
@@ -75,8 +75,7 @@ check that verifies it. Status meanings:
 |-----|--------|----------------|
 | AssetExplorer/Satellite/SCCM field names unverified against live systems | Collections may need `extra.field_map` or an endpoint adjustment before they work | Deployment engineer, with the source-system administrator |
 | SCCM's native Administration Service has no missing-updates projection and uses Windows-integrated auth | A read-only compliance facade or export must be provided; PatchTrack will not join the SMS Provider itself | Deployment engineer, with the SCCM administrator |
-| No Docker execution on the build host | Compose and SELinux behaviour unproven here | Deployment engineer on the target RHEL/Rocky 9.8 host |
-| systemd units never started | `deploy/systemd/*.service` pass `systemd-analyze verify`, but no `patchtrack` account or postgresql-13 service exists on the build host | Deployment engineer, on the target |
+| Native topology not installed on the build host | The units and installer are unit-tested and `systemd-analyze verify` passes, but no `patchtrack` account or PostgreSQL service exists here | Deployment engineer, on the target RHEL/Rocky 9 host |
 | SMTP path untested | Delivery failure handling is code-reviewed, not exercised | Operations, with a test relay |
 | OIDC sign-in absent | Enterprise identity integration requires code | Product owner, next release |
 | No MFA | Password-only sign-in | Product owner, next release |

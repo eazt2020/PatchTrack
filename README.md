@@ -44,31 +44,33 @@ reported and without the next sync undoing it.
   lists and the deployment timezone in the UI.
 - **Data backup** — **Administration → Data backups** creates, on demand or on
   a schedule, one portable `.tar.gz` of the database and report files for
-  disaster recovery or migration to a new host on the same release. A dedicated
-  worker container writes it; the archive carries the release and schema
-  version, digests and restore instructions, and never carries the deployment's
-  secrets.
-- **Installation** — `install.sh` guides a fresh deployment through its
-  parameters, checks every dependency first, verifies HTTPS, migrations, all
-  services and the first administrator afterwards, and automatically reverses
-  its own changes if any step fails. It can route packages, images and service
-  traffic through an HTTP(S) proxy when the host has no direct internet access.
-  `uninstall.sh` prechecks the installed deployment, removes only what the
-  installation created, preserves data volumes unless `--purge-data` is given,
-  and verifies the result. `upgrade.sh` backs up the tree, configuration and
-  database, replaces every file in the tree, recreates all containers at once
-  from the new image (never a rolling upgrade), applies migrations, verifies
-  the stack and restores everything automatically if any step fails. It only
-  upgrades from a published release (3.0.3 or 3.0.7); a host on the retracted
-  3.0.5 is refused and must be reinstalled on a published release with its data
-  restored.
+  disaster recovery or migration to a new host on the same release. A
+  dedicated systemd worker (`patchtrack-backup.service`) writes it; the archive
+  carries the release and schema version, digests and restore instructions, and
+  never carries the deployment's secrets.
+- **Installation** — `install.sh` guides a fresh native deployment through its
+  parameters, checks every dependency first, installs PostgreSQL, Python and
+  the systemd units, verifies HTTPS, migrations, all services and the first
+  administrator afterwards, and automatically reverses its own changes if any
+  step fails. It can route package downloads through an HTTP(S) proxy and
+  supports Satellite-only and fully air-gapped installs from a bundle of the
+  release, Python wheels and RPMs. `uninstall.sh` prechecks the
+  installed deployment, removes only what the installation created, preserves
+  the data directory and database unless `--purge-data` is given, and verifies
+  the result. `upgrade.sh` backs up the tree, configuration and database,
+  replaces every file in the tree, rebuilds the virtualenv, applies
+  migrations, verifies the services and restores everything automatically if
+  any step fails. It only upgrades from a published release (3.0.3 or 3.0.7);
+  a host on the retracted 3.0.5 is refused and must be reinstalled on a
+  published release with its data restored.
 - **Transport and secrets** — HTTPS from first start with a generated
   certificate, replacement with the organisation's own certificate in
-  Settings, and optional file-backed bootstrap secrets for Docker, Podman or
-  systemd deployments.
-- **Operations** — on install, one `patchtrack.service` systemd unit is
-  enabled; `systemctl start|stop|restart patchtrack` is the normal start and
-  stop procedure, and `journalctl -u patchtrack` shows the application log.
+  Settings, and file-backed bootstrap secrets under `/etc/patchtrack/secrets`.
+- **Operations** — on install, `patchtrack.service` (a wrapper around
+  `patchtrack.target`) is enabled; `systemctl start|stop|restart patchtrack`
+  is the normal start and stop procedure. `journalctl -u 'patchtrack@*' -f`
+  shows the service logs and `journalctl -u patchtrack-backup -f` shows the
+  archive worker.
 
 ## What is in this repository
 
@@ -85,10 +87,9 @@ reported and without the next sync undoing it.
 | `services/gateway` | Web UI, session/CSRF handling, API fan-out and TLS termination (8005) |
 | `services/common` | Config, file-backed secrets, database and scheduler helpers, security, TLS, migrations |
 | `deploy/postgres` | SQL migrations |
-| `deploy/backup` | Data-archive worker run in the PostgreSQL container |
-| `deploy/container` | Service image, entrypoint and pinned requirements |
-| `docker-compose.secrets.yml` | Opt-in Compose override for file-backed bootstrap secrets |
-| `deploy/systemd` | Compose systemd service and native (non-container) units |
+| `deploy/backup` | Data-archive worker (`patchtrack-backup.service`) |
+| `deploy/requirements` | Pinned runtime, lock and development requirements |
+| `deploy/systemd` | Native `patchtrack.target`, instance, migration and backup units |
 | `scripts` | HTTPS development launcher, demo data, manual job runner |
 | `tests` | Unit tests, database integration tests, browser smoke test |
 | `docs` | Requirements, design, operations and user documentation |
@@ -99,7 +100,7 @@ Requires Python 3.12 and a local PostgreSQL 13 with a `patchtrack` database.
 
 ```bash
 python3.12 -m venv /opt/patchtrack-venv
-/opt/patchtrack-venv/bin/pip install -r deploy/container/requirements-dev.txt
+/opt/patchtrack-venv/bin/pip install -r deploy/requirements/requirements-dev.txt
 
 scripts/dev-run.sh start      # migrations + five services on 8001-8005
 scripts/dev-run.sh status
@@ -203,11 +204,13 @@ capped list.
 
 ## Deployment
 
-Production deployment uses Docker Compose on RHEL 9 or Rocky 9 with SELinux
-enforcing. The guided installer is the recommended path: it checks the host
-and dependencies, installs a missing runtime with your approval, generates the
-secrets, starts and verifies the stack, and rolls back its own changes on
-failure. See [docs/install.md](docs/install.md) and
+Production deployment is native on RHEL 9 or Rocky 9 with SELinux enforcing:
+five systemd services around a local PostgreSQL cluster. There is no
+container runtime. The guided installer is the recommended path: it checks
+the host and dependencies, installs PostgreSQL and Python with your approval,
+creates the database and service account, generates the secrets, starts and
+verifies the services, and rolls back its own changes on failure. See
+[docs/install.md](docs/install.md) and
 [docs/configuration.md](docs/configuration.md).
 
 ```bash
@@ -217,30 +220,35 @@ sudo ./install.sh          # guided; sudo ./install.sh --check for preflight onl
 The equivalent manual procedure remains available:
 
 ```bash
-cp .env.example .env      # then fill it in; chmod 600
-docker compose up -d --build
+# install Python 3.12, postgresql-server, postgresql and postgresql-contrib
+python3.12 -m venv /opt/patchtrack-venv
+/opt/patchtrack-venv/bin/pip install \
+  --require-hashes -r deploy/requirements/requirements.lock.txt
+# create the role and database, write /etc/patchtrack/.env and the secret
+# files, then install and enable deploy/systemd/*
 ```
 
 Open `https://<host>:8005`. The gateway terminates TLS itself. On first start
-it generates a self-signed certificate in the `tls` volume, so the sign-in page
-is never served over plain HTTP; accept the browser warning until an
-administrator installs the organisation's certificate at **Settings → HTTPS
+it generates a self-signed certificate in `/var/lib/patchtrack/tls`, so the
+sign-in page is never served over plain HTTP; accept the browser warning until
+an administrator installs the organisation's certificate at **Settings → HTTPS
 certificate**. Set `PATCHTRACK_TLS_ENABLED=false` when a reverse proxy
 terminates TLS instead; see
 [TLS configuration](docs/configuration.md#8-tls-termination) and
 [TLS troubleshooting](docs/troubleshooting.md#the-browser-warns-the-certificate-is-not-trusted).
 
-To keep the bootstrap credentials out of `.env`, use the opt-in secrets
-override after creating the required files:
+Bootstrap credentials live in file-backed secrets under
+`/etc/patchtrack/secrets/` (mode 0600, owned by the service account). The
+shared `/etc/patchtrack/.env` names them with `*_FILE` variables; see
+[secret files](docs/security.md#secret-files).
+
+The application is managed as one target:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.secrets.yml up -d
+sudo systemctl start|stop|restart patchtrack
+sudo journalctl -u 'patchtrack@*' -f
+sudo journalctl -u patchtrack-backup -f
 ```
-
-It mounts the database URL, JWT secret, service token and PostgreSQL password
-from `/etc/patchtrack/secrets/`; see
-[secret files](docs/security.md#secret-files) for the layout and the systemd
-equivalent.
 
 ## Documentation
 
@@ -276,9 +284,9 @@ PATCHTRACK_TEST_DATABASE_URL=postgresql+psycopg://patchtrack@/patchtrack_test?ho
   /opt/patchtrack-venv/bin/python -m pytest tests/integration
 ```
 
-The suite currently contains 693 tests: 542 unit tests and 151 database
-integration tests. Integration tests create and drop their own scratch
-database; never point them at a database holding real data.
+The suite is split into unit tests (no database) and database integration
+tests. Integration tests create and drop their own scratch database; never
+point them at a database holding real data.
 
 Browser smoke test (needs Playwright and Chromium, development only):
 

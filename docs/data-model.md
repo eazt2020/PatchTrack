@@ -129,8 +129,9 @@ new host.
 
 One row (`singleton = true`): the worker's `last_seen_at` heartbeat and
 `worker_version`. The reporting service treats it as stale after 60 seconds and
-the Data backups screen warns; a queued backup with no heartbeat means the
-`backup` container is not running. Its data is also excluded from archives.
+the Data backups screen warns; a queued backup with no heartbeat means
+`patchtrack-backup.service` is not running. Its data is also excluded from
+archives.
 
 ## identity
 

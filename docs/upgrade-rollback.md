@@ -1,246 +1,185 @@
 # Upgrade and rollback
 
-## 1. Model
+An upgrade replaces the installed application tree and virtualenv, refreshes
+the installer-owned systemd units, applies database migrations and starts the
+same five services again. It is not a rolling upgrade: every service stops
+before the tree is swapped, and the target is started once the new tree is in
+place.
 
-- Code and schema move together, one image tag, one migration set.
-- Migrations are forward-only and checksummed. An applied migration is never
-  edited; a new one is added.
-- An upgrade is: back up → load the new image → run migrations → start → verify.
-- Only a release that was actually published may be upgraded from. A host still
-  running a withdrawn release (3.0.5) or an unpublished build is refused; it
-  must be reinstalled on a published release (3.0.3 or 3.0.7) and its data
-  restored rather than upgraded in place.
-- The upgrade replaces the whole application tree and recreates every container
-  at once from the new image (Compose's **recreate / simultaneous** strategy).
-  It never performs a rolling replacement, so no old and new component serves
-  side by side. PostgreSQL volumes are preserved.
-- A rollback is: restore the backup → run the previous image.
-- `upgrade.sh` performs those steps from the unpacked new release, including
-  the backup and automatic rollback; the manual commands below remain the
-  reference for what it does.
+`upgrade.sh` takes a mandatory backup first and automatically restores the
+previous tree, virtualenv, units, configuration and database if any step
+fails. The backup is never deleted automatically.
 
-A schema change that cannot be undone by restoring a backup is not allowed in
-a release. Every migration in this repository is additive (`CREATE TABLE IF NOT
-EXISTS`, `ADD CONSTRAINT`, `CREATE INDEX`); none drops a column or rewrites
-data.
+## Migrating from the former container deployment
 
-## 2. Before you start
+This release cannot upgrade a container installation in place. Move the data:
 
-- [ ] Read the release notes ([release-notes.md](release-notes.md)) for
-      migration numbers and required configuration changes.
-- [ ] Take a verified backup ([backup-restore.md](backup-restore.md)).
-- [ ] Note the currently running image tag and the migrations applied.
-- [ ] Have the previous image **on the host** (`docker image ls`), because an
-      air-gapped host cannot pull it back.
-- [ ] Announce the maintenance window. The gateway returns 503 for a few
-      seconds per service restart; in-flight report generations fail and must
-      be retried.
+1. On the old host, create a data archive from **Administration → Data
+   backups**, or take a `pg_dump --format=custom` and a tar of the report
+   volume/exported report directory. Copy `/etc/patchtrack` as well; it holds
+   the secrets and the SMTP key.
+2. On the new host, run the native `install.sh` (a separate host is simplest;
+   the old stack can stay up while the new one is verified).
+3. Stop the new services, restore the database and report files with
+   [backup-restore.md](backup-restore.md), and start them again.
+4. Keep the old host and its volumes until the new installation has been
+   verified, including a report download and a backup.
 
-```bash
-docker compose ps --format '{{.Service}}\t{{.Image}}\t{{.Status}}'
-docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
-  "SELECT version FROM shared.schema_migrations ORDER BY version;"
-```
+`uninstall.sh` in this release refuses a container manifest rather than
+silently leaving containers behind; use the previous release's uninstaller for
+the old host.
 
-## 3. Guided upgrade
+## Before you start
 
-Run the new release's `upgrade.sh` as root from the directory where you
-unpacked it. Do **not** unpack it over `/opt/patchtrack`; the script compares
-the source and target paths and refuses to continue if they overlap.
+- The host must run a **native** installation created by this release's
+  `install.sh`. A container installation is refused; export its data and
+  reinstall natively instead.
+- Only a published release may be the source. This release recognises 3.0.3
+  and 3.0.7. A host on the retracted 3.0.5 is refused and must be reinstalled
+  on a published release with its data restored.
+- Run `upgrade.sh` from the unpacked **new** release directory, not from the
+  installed `/opt/patchtrack` tree.
+- The database role needs `CREATEDB` and `CONNECT` on the maintenance
+  database so a failed migration can be rolled back.
+- Keep at least twice the application-tree size plus the virtualenv size free
+  under the backup directory; the preflight checks this.
+
+## Preflight and backup
 
 ```bash
 sudo ./upgrade.sh --version 3.1.0 --check   # preflight only
-sudo ./upgrade.sh --version 3.1.0           # asks for confirmation
-sudo ./upgrade.sh --version 3.1.0 --yes     # non-interactive
+sudo ./upgrade.sh --version 3.1.0          # perform the upgrade
 ```
 
-The run is logged to `/var/log/patchtrack/upgrade-<UTC>-<pid>.log` (mode
-0600), with `upgrade.log` linking to the newest run. The log records the
-backup path, every verification result and any rollback, so keep it with the
-upgrade backup. See
-[logging.md](logging.md#installer-upgrade-and-uninstaller-logs).
+The target version can also be supplied with `PATCHTRACK_UPGRADE_VERSION` or
+`PATCHTRACK_VERSION`. The preflight checks root, the manifest, the source and
+target paths, the current and new versions, the service account, the
+installer-owned units, `psql`/`pg_dump`/`pg_restore`, the maintenance
+connection, PostgreSQL reachability, current readiness, free space and the
+staging paths.
 
-`--version` defaults to `PATCHTRACK_UPGRADE_VERSION`, then
-`PATCHTRACK_VERSION`. The target must differ from the installed version and
-must not be older or a withdrawn release; a downgrade needs a database restore,
-not an upgrade. The installed version must itself be a published release:
-upgrading is supported from 3.0.3 and 3.0.7. A host carrying the retracted
-3.0.5 is refused with an instruction to reinstall a published release and
-restore its data, because no supported upgrade path starts there.
+The backup is written under `/var/lib/patchtrack/upgrades/upgrade-<UTC>/`:
 
-The prechecks read `/etc/patchtrack/install.json`, so they know the runtime,
-image, account and directories the installation created. They require root, a
-healthy current installation (all four services ready), a running PostgreSQL
-container, the service account, the container runtime, free space and a source
-tree that looks like a PatchTrack release. They also refuse existing
-`patchtrack.upgrade-new` or `patchtrack.upgrade-old` staging directories, so a
-previous interrupted run must be inspected before trying again.
+| Path | Contents |
+|---|---|
+| `app/` | The previous application tree |
+| `config/` | `/etc/patchtrack` (`.env`, `install.json`, secrets, ports) |
+| `database.dump` | `pg_dump --format=custom` of the whole database |
+| `upgrade.json` | Versions, paths and timestamp |
 
-The backup is mandatory and is written to
-`/var/lib/patchtrack/upgrades/upgrade-<timestamp>/`:
+## What the upgrade does
 
-| Item | Contents |
-|------|----------|
-| `app/` | Previous application tree |
-| `config/` | `.env`, `install.json`, secrets and any operator files |
-| `database.dump` | PostgreSQL custom-format dump taken with `pg_dump -Fc` |
-| `upgrade.json` | From/to version, image, paths and creation time |
+1. copies the new release beside the installed tree and swaps it in;
+2. verifies every managed file matches the new release, so a partial copy is
+   caught before any service starts;
+3. refreshes the installer-owned units (`patchtrack@.service`, the migration,
+   backup and target units, and the wrapper) and reloads systemd;
+4. updates `PATCHTRACK_VERSION` in `/etc/patchtrack/.env`;
+5. stops `patchtrack.service`/`patchtrack.target`, the five instances and the
+   backup worker; PostgreSQL stays up;
+6. renames the old virtualenv aside, creates the new one and installs the
+   hashed requirements from the new release;
+7. restarts `patchtrack-migrate.service` and checks it succeeded;
+8. starts `patchtrack.target` and waits for `/readyz`;
+9. verifies `/healthz`, the sign-in page and `/api/version` equals the target
+   release;
+10. records the new version in `install.json` and removes the previous tree
+    and virtualenv (the backup remains).
 
-Backups are never deleted automatically. The dump contains the whole
-`patchtrack` database; the database password stays in the existing secret
-files and is not passed on a command line.
-
-The upgrade then stages a complete copy of the new tree beside the current one,
-swaps it into place and compares every managed file and symlink against the
-release that was staged. A missing file, a different digest or a stale file
-left from the previous release stops the upgrade before any container starts.
-It then refreshes an installer-owned systemd unit, changes
-`PATCHTRACK_VERSION`, builds `patchtrack:<version>`, stops the five application
-services (PostgreSQL stays up), runs the `migrate` service and recreates the
-whole stack with `docker compose up -d --force-recreate --remove-orphans`
-(`--pull never` for an air-gapped installation). All containers are replaced
-simultaneously from the new image; no rolling replacement is attempted. It
-verifies `/readyz`, `/healthz`, the sign-in page and the migration table, then
-records the version in `install.json` and removes the previous tree. The
-previous image is kept on the host.
-
-When the installation has the `patchtrack.service` systemd unit, the upgrade
-stops that unit, starts PostgreSQL for the migration, recreates the stack
-directly while the unit is stopped, and starts the unit afterwards so systemd
-reports the running stack as active. The unit remains active
-and enabled across the upgrade. An installation made before the unit existed
-is upgraded with Compose commands and keeps its previous start method.
-
-If any step after staging fails, the script stops the new services, restores
-the previous tree, `.env` and `install.json`, and restores the database when
-migrations had started. It renames the failed database to
-`patchtrack_failed_upgrade_<timestamp>`, creates a fresh `patchtrack` database
-and restores into it from `database.dump`, so tables introduced by the failed
-release cannot survive the rollback and the failed state remains available for
-investigation. It then rebuilds the previous image if it is missing, starts the
-previous version and waits for it to become ready. If the rollback itself
-cannot complete, it prints the exact backup paths and database names for manual
-recovery and leaves them in place. It never claims success when a check
-failed.
-
-Post-upgrade checks use the gateway directly on the bind address and port
-recorded in `.env`; like the installer, they skip proxy settings and accept
-the generated certificate. They do not create or sign in an administrator.
-
-## 4. Manual upgrade
-
-Use this when upgrading without the script, for example from a signed bundle
-that predates `upgrade.sh`.
+## Verification
 
 ```bash
-cd /opt/patchtrack
-old_version=$(grep -oP 'PATCHTRACK_VERSION=\K.*' .env || echo 3.0.3)
-echo "$old_version" > /var/lib/patchtrack/previous-version
-
-# 1. Back up
-/usr/local/sbin/patchtrack-backup.sh
-
-# 2. Load the new image
-docker load -i /srv/bundles/patchtrack-3.1.0/patchtrack-app-3.1.0.tar
-
-# 3. Point compose at it
-sudo sed -i 's/^PATCHTRACK_VERSION=.*/PATCHTRACK_VERSION=3.1.0/' /etc/patchtrack/.env
-
-# 4. Apply migrations while nothing writes
-docker compose stop gateway identity inventory compliance reporting
-docker compose run --rm migrate
-
-# 5. Start everything
-docker compose up -d --pull never
-docker compose ps
+curl -fsSk https://127.0.0.1:8005/readyz
+curl -fsSk https://127.0.0.1:8005/api/version
+sudo systemctl status 'patchtrack@*' patchtrack-backup --no-pager
+sudo journalctl -u 'patchtrack@*' -u patchtrack-backup --since '15 minutes ago'
 ```
 
-If a migration fails, the runner aborts the transaction and leaves the schema
-unchanged. Fix the cause (a privilege problem, a lock) and re-run; do not edit
-the migration file.
+| Check | Expected |
+|---|---|
+| `/readyz` | `status: ready`, four services `ok` |
+| `/api/version` | the new release tag |
+| Units | every `patchtrack@` instance and the backup worker active |
+| Logs | no traceback in the last 15 minutes |
+| Reports | the Reports screen lists the existing history; a new PDF generates |
+| Data | snapshot history and the audit trail are unchanged |
 
-## 5. Verify the upgrade
+## Automatic rollback
 
-| Check | How |
-|-------|-----|
-| Services healthy | `docker compose ps` all `healthy` |
-| Gateway responding | `curl -fsSk https://127.0.0.1:8005/healthz` |
-| Sign-in works | Sign in in a browser |
-| Figures unchanged | `GET /api/compliance/summary` matches the value recorded before the upgrade |
-| Reports still download | Download the most recent report; its SHA-256 matches `reporting.reports.sha256` |
-| Scheduled jobs resume | Next `jobs/tick` returns `processed` without errors |
-| Migrations applied | The new version appears in `shared.schema_migrations` |
-| No errors | `docker compose logs --since 15m | grep -i error` |
+If any step fails, the upgrader:
 
-The compliance figures must not change as a result of an upgrade alone. A
-change means the upgrade altered evaluation semantics; that belongs in the
-release notes and in a policy version, not in a silent code change. Stop and
-investigate.
+1. stops the services it started;
+2. restores `.env` and `install.json` from `config/`;
+3. restores the previous unit files and reloads systemd;
+4. restores or re-copies the previous application tree;
+5. restores the previous virtualenv;
+6. if migrations had started, terminates the failed database's connections,
+   renames it to `patchtrack_failed_upgrade_<UTC>`, creates a new database and
+   runs `pg_restore` from `database.dump`;
+7. starts `patchtrack.target` and waits for readiness.
 
-## 6. Rollback
+The failed database is deliberately kept beside the restored one so an
+investigation does not lose evidence. Drop it after verification.
+
+## Manual rollback
+
+If the automatic rollback cannot finish, restore from the backup by hand:
 
 ```bash
-cd /opt/patchtrack
-previous=$(cat /var/lib/patchtrack/previous-version)
+BACKUP=/var/lib/patchtrack/upgrades/upgrade-<UTC>
 
-docker compose stop gateway identity inventory compliance reporting
+sudo systemctl stop patchtrack.service patchtrack.target \
+  'patchtrack@*' patchtrack-backup
 
-# Restore the database taken before the upgrade.
-docker compose exec -T postgres psql -U patchtrack -d postgres <<'SQL'
-ALTER DATABASE patchtrack RENAME TO patchtrack_failed_upgrade;
-CREATE DATABASE patchtrack_restore OWNER patchtrack;
-SQL
-docker compose exec -T postgres pg_restore -U patchtrack -d patchtrack_restore \
-  --no-owner --no-privileges < /var/backups/patchtrack/patchtrack-db-<stamp>.dump
-docker compose exec -T postgres psql -U patchtrack -d postgres <<'SQL'
-ALTER DATABASE patchtrack RENAME TO patchtrack_new_unverified;
-ALTER DATABASE patchtrack_restore RENAME TO patchtrack;
-SQL
+# Application tree and virtualenv. The upgrader may have left the previous
+# tree and virtualenv beside the new ones as *.upgrade-old; use those when
+# present, otherwise rebuild them from the backup.
+sudo rm -rf /opt/patchtrack /opt/patchtrack-venv
+if [ -d /opt/patchtrack.upgrade-old ]; then
+  sudo mv /opt/patchtrack.upgrade-old /opt/patchtrack
+else
+  sudo cp -a "$BACKUP/app" /opt/patchtrack
+fi
+if [ -d /opt/patchtrack-venv.upgrade-old ]; then
+  sudo mv /opt/patchtrack-venv.upgrade-old /opt/patchtrack-venv
+else
+  sudo python3.12 -m venv /opt/patchtrack-venv
+  sudo /opt/patchtrack-venv/bin/pip install --require-hashes \
+    -r /opt/patchtrack/deploy/requirements/requirements.lock.txt
+fi
 
-sudo sed -i "s/^PATCHTRACK_VERSION=.*/PATCHTRACK_VERSION=$previous/" /etc/patchtrack/.env
-docker compose up -d --pull never
+# Configuration.
+sudo cp -a "$BACKUP/config/." /etc/patchtrack/
+
+# Database.
+sudo runuser -u postgres -- psql -c \
+  "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+    WHERE datname = 'patchtrack' AND pid <> pg_backend_pid()"
+sudo runuser -u postgres -- psql -c \
+  'ALTER DATABASE patchtrack RENAME TO patchtrack_failed_upgrade'
+sudo runuser -u postgres -- psql -c \
+  'CREATE DATABASE patchtrack OWNER patchtrack'
+sudo pg_restore --dbname 'postgresql://patchtrack:<password>@127.0.0.1:5432/patchtrack' \
+  --no-owner --no-privileges --single-transaction "$BACKUP/database.dump"
+
+sudo systemctl daemon-reload
+sudo systemctl start patchtrack.target
+curl -fsSk https://127.0.0.1:8005/readyz
 ```
 
-Rolling back the image **without** restoring the database is supported only if
-the new release added migrations that the old code ignores. In practice, always
-restore. Keeping the failed database as `patchtrack_failed_upgrade` preserves
-evidence for the vendor.
+Replace `<password>` with the value in
+`/etc/patchtrack/secrets/database_url`, or use that URL directly.
 
-### What rollback costs
+## Offline upgrades
 
-- Any reports generated after the backup are lost, unless you restore the
-  report volume from the same point or re-generate them from snapshots.
-- Any collection performed after the backup repeats on the next sync.
-- The audit trail returns to the backup point. Export the post-upgrade audit
-  rows first if an investigation is under way:
+The installer records `installation_mode=offline` and the wheelhouse path in
+`install.json`. `upgrade.sh` reuses them when rebuilding the virtualenv. Keep
+the new release's wheels in that directory before starting the upgrade; a
+missing wheel fails the upgrade and triggers rollback. See
+[offline-deployment.md](offline-deployment.md).
 
-  ```bash
-  docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
-    "COPY (SELECT * FROM shared.audit_events WHERE occurred_at > '<backup time>')
-     TO STDOUT WITH (FORMAT csv, HEADER)" > /var/backups/patchtrack/audit-post-upgrade.csv
-  ```
+## Reporting a failed upgrade
 
-## 7. Rolling back a single service
-
-Because all five services share one image and one database schema, rolling back
-one service independently is only safe for gateway and identity (no schema
-ownership conflict). For inventory/compliance/reporting, roll back the whole
-set or not at all.
-
-## 8. Configuration changes that accompany an upgrade
-
-An upgrade may add a required environment variable. The release notes list
-them; the pattern is always "add it with a safe default" so an operator who
-misses it gets a working system, not a silent behaviour change.
-
-## 9. Version numbering
-
-`MAJOR.MINOR.PATCH`:
-
-- **MAJOR** — a change to compliance semantics, or a migration that cannot be
-  reversed by restoring a backup.
-- **MINOR** — new capability, new additive migration.
-- **PATCH** — fix with no schema change and no change to any published figure.
-
-The image tag is the release identity; `PATCHTRACK_VERSION` in `.env` must match
-it.
+Keep the entire `upgrade-<UTC>` directory and the failed database until the
+investigation closes. The run log is under `/var/log/patchtrack/upgrade-*.log`
+(see [logging.md](logging.md)).

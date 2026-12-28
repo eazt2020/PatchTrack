@@ -1,9 +1,9 @@
 """In-app data archives: queue, download controls and a real round trip.
 
-The worker is a shell script in the PostgreSQL container, so these tests run it
-against the test database with the host's pg_dump/pg_restore. That proves the
-archive layout, the exclusions, and restore into a freshly created database,
-not just that a row changed status.
+The worker is a shell script run natively by `patchtrack-backup.service`, so
+these tests run it against the test database with the host's
+pg_dump/pg_restore. That proves the archive layout, the exclusions, and restore
+into a freshly created database, not just that a row changed status.
 """
 
 from __future__ import annotations

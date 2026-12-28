@@ -80,14 +80,14 @@ class Settings(BaseSettings):
     report_dir: Path = Path("/var/lib/patchtrack/reports")
     report_retention_days: int = 2555
 
-    # Data archives are written by the backup worker container onto a volume
-    # that the reporting service mounts read-only. The retention count is an
-    # initial default; the live value is in shared.app_settings and is edited
-    # in the console. The worker applies it after each successful archive.
+    # Data archives are written by the backup worker service into a directory
+    # that the reporting service also reads. The retention count is an initial
+    # default; the live value is in shared.app_settings and is edited in the
+    # console. The worker applies it after each successful archive.
     backup_dir: Path = Path("/var/lib/patchtrack/backups")
     # An archive downloaded earlier can be uploaded for an in-console restore.
-    # It is staged here, not on the backups volume, so retention and the
-    # archive listing never see it. The backup worker reads the same volume.
+    # It is staged here, not in the backups directory, so retention and the
+    # archive listing never see it. The backup worker reads the same directory.
     restore_upload_dir: Path = Path("/var/lib/patchtrack/restore-uploads")
     restore_upload_max_bytes: int = Field(
         4 * 1024 * 1024 * 1024,

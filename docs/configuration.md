@@ -17,7 +17,7 @@ not edit it.
 | `PATCHTRACK_APP_TIMEZONE` | — | **Removed.** The deployment timezone is a database setting, changed in **Settings → Platform**, so every service picks it up without a restart. See [Time zone](#time-zone) below. |
 | `PATCHTRACK_LOG_LEVEL` | `INFO` | Uvicorn log level |
 | `PATCHTRACK_MAX_REQUEST_BYTES` | `67108864` (64 MiB) | Largest accepted request body. Justification evidence is submitted base64-encoded, so keep this comfortably above the combined attachment size. A larger body is refused with `413` before parsing. The restore-upload route uses `PATCHTRACK_RESTORE_UPLOAD_MAX_BYTES` instead. |
-| `PATCHTRACK_VERSION` | `3.0.7` | Image tag used by compose |
+| `PATCHTRACK_VERSION` | `3.0.7` | Release recorded in the console, API and data archives; the installer maintains it |
 
 ### Time zone
 
@@ -56,27 +56,23 @@ file names, permissions and contents.
 
 | Variable | Default | Notes |
 |----------|---------|-------|
-| `PATCHTRACK_DATABASE_URL` | **required** | `postgresql+psycopg://user:password@host:5432/patchtrack?sslmode=prefer` for the bundled database; `sslmode=require` or `verify-full` for an external one |
+| `PATCHTRACK_DATABASE_URL` | **required** | `postgresql+psycopg://user:password@127.0.0.1:5432/patchtrack?sslmode=prefer` for the local cluster; `sslmode=require` or `verify-full` for an external one. Usually supplied through `PATCHTRACK_DATABASE_URL_FILE`. |
 | `PATCHTRACK_DB_POOL_SIZE` | 5 | Per service |
 | `PATCHTRACK_DB_POOL_MAX_OVERFLOW` | 5 | Burst above the pool |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | — | Used by the bundled postgres container only |
-| `POSTGRES_IMAGE` | `docker.io/library/postgres:17` | Override for an air-gapped mirror, or for Red Hat's `registry.redhat.io/rhel9/postgresql-17` (needs a subscription and a terms acceptance) |
-| `POSTGRES_DATA_DIR` | `/var/lib/postgresql/data` | Data directory inside the database image; Red Hat's image uses `/var/lib/pgsql/data` |
-| `PROMETHEUS_IMAGE` | `docker.io/prom/prometheus:v3.15.1` | Scraper image for the optional `monitoring` profile |
-| `PATCHTRACK_PROMETHEUS_PORT` | `9090` | Loopback port for the bundled Prometheus |
 
-The services refuse to start without `PATCHTRACK_DATABASE_URL`. The bundled
-`postgres` image does not enable server TLS by default, and it publishes no
-host port: the database is reachable only over the private Compose bridge, so
-the bundled URL uses `sslmode=prefer`. That negotiates TLS if the image is
-later configured to offer it, and otherwise uses the isolated bridge. An
-external PostgreSQL service must use `sslmode=require` at minimum and
-`verify-full` where the server certificate is verifiable. Never `disable`.
+The services refuse to start without a database URL. The installer creates a
+local PostgreSQL 13+ cluster, role and database and writes the URL to
+`/etc/patchtrack/secrets/database_url`. The local server does not offer TLS by
+default, so the generated URL uses `sslmode=prefer`; it negotiates TLS if the
+server is later configured for it. An external PostgreSQL service must use
+`sslmode=require` at minimum and `verify-full` where the server certificate is
+verifiable. Never `disable`. The role needs `CREATEDB` so an upgrade can
+restore the database after a failed migration.
 
-**Sizing.** Five services × (pool 5 + overflow 5) = up to 50 connections.
-PostgreSQL's default `max_connections` is 100, which leaves headroom for psql
-and maintenance. If you run several instances of anything, raise
-`max_connections` or lower the pools.
+**Sizing.** Five services × (pool 5 + overflow 5) = up to 50 connections, plus
+the backup worker's short-lived `pg_dump`/`pg_restore` connections.
+PostgreSQL's default `max_connections` is 100, which leaves headroom. If you
+run several instances of anything, raise `max_connections` or lower the pools.
 
 ## 3. Secrets
 
@@ -111,21 +107,20 @@ at start-up rather than falling back to the plain variable; an empty
 `*_FILE` variable means "not configured". Files readable by group or other
 users are reported in the log without their content.
 
-For Compose, the opt-in `docker-compose.secrets.yml` mounts
-`/etc/patchtrack/secrets/{database_url,jwt_secret,service_token,postgres_password}`
-as secrets and masks the plain variables. For systemd, use
+The native units read `/etc/patchtrack/.env`, which names the four files under
+`/etc/patchtrack/secrets/`. The installer writes them mode 0600, owned by the
+service account. A systemd-credential deployment can instead use
 `LoadCredential=` or `LoadCredentialEncrypted=` and point the `_FILE`
-variables at `%d/<name>`; see
-[security.md](security.md#secret-files).
+variables at `%d/<name>`; see [security.md](security.md#secret-files).
 
 ## 4. Reporting
 
 | Variable | Default | Notes |
 |----------|---------|-------|
-| `PATCHTRACK_REPORT_DIR` | `/var/lib/patchtrack/reports` | Must be the mounted volume path in containers |
+| `PATCHTRACK_REPORT_DIR` | `/var/lib/patchtrack/reports` | Report directory; the services must be able to write it |
 | `PATCHTRACK_REPORT_RETENTION_DAYS` | 2555 | File retention; metadata is kept |
-| `PATCHTRACK_BACKUP_DIR` | `/var/lib/patchtrack/backups` | Where the backup worker writes data archives; the reporting service reads the same mount read-only to serve downloads |
-| `PATCHTRACK_RESTORE_UPLOAD_DIR` | `/var/lib/patchtrack/restore-uploads` | Staging volume for archives uploaded for an in-console restore; reporting writes it, the worker reads and removes the file after the attempt |
+| `PATCHTRACK_BACKUP_DIR` | `/var/lib/patchtrack/backups` | Where the backup worker writes data archives; the reporting service reads the same directory to serve downloads |
+| `PATCHTRACK_RESTORE_UPLOAD_DIR` | `/var/lib/patchtrack/restore-uploads` | Staging directory for archives uploaded for an in-console restore; reporting writes it, the worker reads and removes the file after the attempt |
 | `PATCHTRACK_RESTORE_UPLOAD_MAX_BYTES` | `4294967296` (4 GiB) | Largest restore upload accepted on `/restores/upload`; every other request keeps `PATCHTRACK_MAX_REQUEST_BYTES` |
 | `PATCHTRACK_BACKUP_INTERVAL` | `86400` (24 h) | Initial cadence of the `reporting.backup` job; the stored row wins after the first run |
 | `PATCHTRACK_BACKUP_RETENTION` | `7` | Initial archive count; live value is on the Data backups screen (1–90) |
@@ -158,7 +153,7 @@ restarting anything.
 | Report file retention | 2555 days | Files older than the window are deleted by the daily report-retention job |
 | SMTP relay | environment values | Host, port, STARTTLS, username, password (encrypted) and sender used for scheduled report email |
 | System timezone | UTC | Calendar day used by schedules, snapshots, period boundaries and report timestamps |
-| Data backup retention | `PATCHTRACK_BACKUP_RETENTION` (7) | Completed archives kept on the backups volume; range 1–90. The worker applies a new value after the next successful archive |
+| Data backup retention | `PATCHTRACK_BACKUP_RETENTION` (7) | Completed archives kept in the backups directory; range 1–90. The worker applies a new value after the next successful archive |
 
 Audit retention is applied by `POST /jobs/audit-purge` on the identity service,
 which the in-app scheduler runs once a day (`PATCHTRACK_AUDIT_PURGE_INTERVAL`).
@@ -166,17 +161,17 @@ The trail is otherwise append-only: the API can set the window, but there is no
 route that edits or deletes an individual event. Changing the window is itself
 audited.
 
-Data archives are written by the `backup` container, not by the reporting
-service. That container runs the same PostgreSQL image as the database, so
-`pg_dump` always matches the server major version, and it mounts the `backups`
-and `reports` volumes. It reads its configuration from the same `.env`; the
-only extra variables it understands are `PATCHTRACK_BACKUP_POLL_SECONDS`
-(default 10) and `PATCHTRACK_BACKUP_ONCE` (used by tests and by an operator who
-wants one pass before starting the loop). `PATCHTRACK_VERSION` is recorded in
-each manifest; Compose passes it from `.env`. A manually assembled deployment
-that omits it records `unknown`, and the Data backups screen falls back to the
-worker's heartbeat value. See
-[backup-restore.md](backup-restore.md#in-app-data-archive).
+Data archives are written by `patchtrack-backup.service`, not by the reporting
+service. The host's `pg_dump`/`pg_restore` come from the same PostgreSQL
+package stream as the server, so the major versions match. The worker reads
+the same `.env` and writes the backups directory; the reporting service reads
+it to serve downloads. The only extra variables it understands are
+`PATCHTRACK_BACKUP_POLL_SECONDS` (default 10) and `PATCHTRACK_BACKUP_ONCE`
+(used by tests and by an operator who wants one pass before starting the
+loop). `PATCHTRACK_VERSION` is recorded in each manifest; the systemd unit
+passes it from `.env`. A manually assembled deployment that omits it records
+`unknown`, and the Data backups screen falls back to the worker's heartbeat
+value. See [backup-restore.md](backup-restore.md#in-app-data-archive).
 
 ## 5. Scheduler
 
@@ -214,7 +209,7 @@ variable affects only a job whose row has not yet been created.
 
 | Variable | Default | Notes |
 |----------|---------|-------|
-| `PATCHTRACK_SOLARIS_INBOX` | `/var/lib/patchtrack/solaris-inbox` | Must match the mounted volume |
+| `PATCHTRACK_SOLARIS_INBOX` | `/var/lib/patchtrack/solaris-inbox` | Must be readable by the inventory service |
 | `PATCHTRACK_ASSETEXPLORER_BASE_URL` | empty | Informational; the integration row is authoritative |
 | `PATCHTRACK_SATELLITE_BASE_URL` | empty | Informational |
 | `PATCHTRACK_SCCM_BASE_URL` | empty | Informational |
@@ -251,19 +246,23 @@ A bare value (anything not starting with `env:` or `file:`) is rejected with a
 422 and an explanation. This is what stops a password ending up in the
 database, the audit trail and a backup.
 
-Mount credential files into the container; do not put them in `.env` if you can
-avoid it, because compose reads `.env` for interpolation and it is easy to leak
-into logs.
+Prefer a `file:` reference for integration credentials; do not put the
+credential itself in `.env` if you can avoid it, because the environment is
+visible in `/proc/<pid>/environ` and easy to leak into logs.
 
 ## 7. Network and proxy
 
 | Variable | Default | Notes |
 |----------|---------|-------|
-| `PATCHTRACK_BIND_ADDRESS` | `127.0.0.1` | Published port bind address; keep on loopback behind a proxy |
-| `PATCHTRACK_GATEWAY_PORT` | 8005 | |
-| `PATCHTRACK_FORWARDED_IPS` | `127.0.0.1` | Comma-separated proxies allowed to set `X-Forwarded-*`. **Never `*`.** |
-| `PATCHTRACK_INTERNAL_FORWARDED_IPS` | `172.16.0.0/12` | Compose only. The backend services' `PATCHTRACK_FORWARDED_IPS`: the compose network that the gateway reaches them from. Without it, audit records show the gateway container's address instead of the operator's. **Never `*`.** |
-| `PATCHTRACK_IDENTITY_URL` … `PATCHTRACK_REPORTING_URL` | loopback ports | Internal service URLs used by the gateway |
+| `PATCHTRACK_BIND_ADDRESS` | `127.0.0.1` | Gateway bind address; keep on loopback behind a proxy |
+| `PATCHTRACK_GATEWAY_PORT` | 8005 | HTTPS gateway port |
+| `PATCHTRACK_FORWARDED_IPS` | `127.0.0.1` | Comma-separated peers allowed to set `X-Forwarded-*`. **Never `*`.** |
+| `PATCHTRACK_IDENTITY_URL` … `PATCHTRACK_REPORTING_URL` | loopback ports | Internal service URLs used by the gateway. The four backends bind `127.0.0.1` and publish nothing else. |
+
+The per-instance port and host live in `/etc/patchtrack/ports/<service>`:
+`PORT=8001`…`8004` with `HOST=127.0.0.1`, and `PORT=8005` with the configured
+gateway bind address. Change them and restart the affected instance; they are
+not in `.env` because each systemd instance reads its own file.
 
 ## 8. TLS termination
 
@@ -277,7 +276,7 @@ sets it to `false` deliberately.
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `PATCHTRACK_TLS_ENABLED` | `true` in `.env.example`; `false` when unset | Gateway serves HTTPS. Set `false` only when a reverse proxy terminates TLS; set it explicitly in an upgraded deployment's `.env` (new installation files ship `true`) |
-| `PATCHTRACK_TLS_DIR` | `/var/lib/patchtrack/tls` | Directory holding the certificate and key; mount it as a volume |
+| `PATCHTRACK_TLS_DIR` | `/var/lib/patchtrack/tls` | Directory holding the certificate and key; owned by the service account |
 | `PATCHTRACK_TLS_CERT_FILE` | `server.crt` | Relative names resolve under `PATCHTRACK_TLS_DIR` |
 | `PATCHTRACK_TLS_KEY_FILE` | `server.key` | Relative names resolve under `PATCHTRACK_TLS_DIR`; must not be readable by others |
 | `PATCHTRACK_TLS_HOSTNAME` | host name | DNS name placed in the generated certificate |
@@ -353,12 +352,12 @@ Set `PATCHTRACK_FORWARDED_IPS` to the proxy's source address as seen by the
 gateway. If the proxy is on the same host, that is `127.0.0.1`.
 
 The gateway is the only origin of `X-Forwarded-For` as far as the backend
-services are concerned. Each backend accepts the header only from the compose
-network address range (`PATCHTRACK_INTERNAL_FORWARDED_IPS`), and none of the
-four publishes a port, so a client cannot reach them to spoof it. No service
-parses the raw header itself: uvicorn rewrites the peer address for trusted
-sources only, and the application records an address it cannot parse as NULL
-rather than rejecting the request.
+services are concerned. Each backend accepts the header only from loopback
+(`PATCHTRACK_FORWARDED_IPS=127.0.0.1`), where the gateway reaches it, and none
+of the four publishes a port, so a client cannot reach them to spoof it. No
+service parses the raw header itself: uvicorn rewrites the peer address for
+trusted sources only, and the application records an address it cannot parse
+as NULL rather than rejecting the request.
 
 ## 9. Policy (not environment)
 
@@ -386,7 +385,10 @@ not the source of truth), so a review can show what changed between quarters.
 Most changes need a restart of the affected service:
 
 ```bash
-sudo -u patchtrack docker compose up -d --force-recreate identity inventory compliance reporting gateway
+sudo systemctl restart 'patchtrack@identity' 'patchtrack@inventory' \
+  'patchtrack@compliance' 'patchtrack@reporting' 'patchtrack@gateway'
+# or, for every service and the backup worker:
+sudo systemctl restart patchtrack.target
 ```
 
 Changes to integration settings, policy and schedules take effect without a

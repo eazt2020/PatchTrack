@@ -1,0 +1,46 @@
+# PatchTrack data-archive worker (native installation).
+#
+# Runs the data-archive worker: it polls shared.backup_runs, writes
+# database.dump with pg_dump, archives the report
+# directory, applies retention, and performs console-requested restores. It
+# runs as the service account and connects to PostgreSQL over the host's
+# client tools, so pg_dump and pg_restore must match the server's major
+# version (the installer installs both from the same package stream).
+[Unit]
+Description=PatchTrack data-archive worker
+Documentation=file:/opt/patchtrack/docs/backup-restore.md
+After=network-online.target postgresql.service patchtrack-migrate.service
+Wants=network-online.target
+Requires=patchtrack-migrate.service
+
+[Service]
+Type=simple
+User=patchtrack
+Group=patchtrack
+EnvironmentFile=/etc/patchtrack/.env
+WorkingDirectory=/opt/patchtrack
+ExecStart=/opt/patchtrack/deploy/backup/backup-worker.sh
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/patchtrack
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-"""The scheduled-job runners must use a service credential, not a human one.
+"""The scheduled-job runner must use a service credential, not a human one.
 
 A scheduled job has no user session. The in-app scheduler calls the service
 functions directly, but the manual runner still ships for operators; if it
@@ -53,32 +53,13 @@ def test_the_job_script_fails_on_a_reported_failure():
     assert '"status"' in text and '"failed"' in text
 
 
-def test_the_job_script_works_in_both_deployments():
-    # The same script has to serve a compose installation and a systemd one;
-    # a container-only runner silently breaks the native deployment.
+def test_the_job_script_uses_the_native_loopback_transport():
     text = (SCRIPTS / "patchtrack-job.sh").read_text()
-    assert "PATCHTRACK_MODE" in text
-    assert "docker compose" in text            # container transport
-    assert '127.0.0.1:$(port_for' in text      # native transport
-    assert "/etc/patchtrack/ports/" in text    # native port lookup
-
-
-def test_the_container_transport_supports_podman():
-    # RHEL and Rocky ship Podman, and the deployment guide uses
-    # podman-compose. A runner that only knows `docker compose` would fall
-    # back to the native transport there and then fail to reach a port that
-    # is not published — a silent break of the container deployment.
-    text = (SCRIPTS / "patchtrack-job.sh").read_text()
-    assert "podman-compose" in text
-    assert "com.docker.compose.service" in text   # label lookup works in both
-    assert "PATCHTRACK_CONTAINER_CLI" in text
-
-
-def test_the_container_transport_never_needs_a_host_credential():
-    text = (SCRIPTS / "patchtrack-job.sh").read_text()
-    # The token and PORT are read inside the container, from its env_file.
-    assert 'os.environ["PATCHTRACK_SERVICE_TOKEN"]' in text
-    assert "exec -T" in text
+    assert "PATCHTRACK_MODE" not in text
+    assert "docker compose" not in text
+    assert "podman-compose" not in text
+    assert '127.0.0.1:$(port_for' in text
+    assert "/etc/patchtrack/ports/" in text
 
 
 def test_the_native_transport_isolates_the_interpreter():
@@ -86,3 +67,7 @@ def test_the_native_transport_isolates_the_interpreter():
     assert '"$PYTHON" -I -' in text
 
 
+def test_the_token_can_come_from_the_file_backed_secret():
+    text = (SCRIPTS / "patchtrack-job.sh").read_text()
+    assert "PATCHTRACK_SERVICE_TOKEN_FILE" in text
+    assert "/etc/patchtrack/secrets/service_token" in text

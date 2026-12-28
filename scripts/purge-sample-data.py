@@ -10,8 +10,8 @@ at real systems. Every row it writes is marked:
 * sync runs carry ``details.demo_data``.
 
 This script deletes only those marked rows. The application, the configuration,
-the container images and every non-sample row are left untouched, so a host
-that was evaluated with sample data can be handed over for real use without
+the services and every non-sample row are left untouched, so a host that was
+evaluated with sample data can be handed over for real use without
 reinstalling.
 
 Usage::

@@ -157,9 +157,9 @@ real source system this repository cannot reach.
 |----|-------------|----------------|
 | FR-K1 | Deterministic migrations with checksum verification | `patchtrack_common.migrate` |
 | FR-K2 | A modified applied migration is an error, not a silent re-run | checksum comparison raises |
-| FR-K3 | All services run as non-root with a read-only root filesystem | `deploy/container/Dockerfile`, `docker-compose.yml` |
-| FR-K4 | Health checks gate startup ordering | compose `healthcheck` + `service_healthy` |
-| FR-K5 | Installation works offline from a prepared bundle | [offline-deployment.md](offline-deployment.md) |
+| FR-K3 | All services run as non-root with a read-only filesystem except the data directory | `deploy/systemd/patchtrack@.service`, `patchtrack-backup.service` |
+| FR-K4 | Migrations complete before any service serves a request | `patchtrack-migrate.service` + `Requires=`/`Before=` on every instance |
+| FR-K5 | Installation works offline from a release archive and a wheelhouse | [offline-deployment.md](offline-deployment.md) |
 
 ## Known gaps for this release
 
@@ -184,7 +184,7 @@ real source system this repository cannot reach.
   its schedule. The watched-inbox path remains for hosts SSH cannot reach.
 - **OIDC sign-in is not implemented**, though the schema and the "external
   identity" error path exist.
-- **No Docker-based end-to-end test has been run on this host** (Docker is not
-  installed here); the compose topology is verified by inspection and the
-  native launcher is verified by execution. See
+- **The native systemd topology is verified by unit tests and by inspection on
+  this build host.** A full install, upgrade and uninstall should be exercised
+  on the target RHEL/Rocky 9 host before production. See
   [testing-strategy.md](testing-strategy.md).

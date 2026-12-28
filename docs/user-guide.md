@@ -430,9 +430,9 @@ JWT secret, service token, TLS private key or database password.
   job. Change its cadence at **Reporting → Schedules → System jobs**, or switch
   it off there; the first reporting start after installation or upgrade queues
   one promptly.
-- The **worker** tile shows the dedicated `backup` container's heartbeat. If it
-  says *Not running*, a queued request will wait until the container is
-  started (`docker compose ps backup`, `docker compose logs backup`).
+- The **worker** tile shows the `patchtrack-backup` service's heartbeat. If it
+  says *Not running*, a queued request will wait until the service is started
+  (`systemctl status patchtrack-backup`, `journalctl -u patchtrack-backup`).
 - **Retention** is the number of completed archives kept, 1–90. The worker
   removes older archives and their rows after the next successful backup, so
   the screen can briefly show more than the limit.

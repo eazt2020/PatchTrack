@@ -10,7 +10,7 @@
 [Unit]
 Description=PatchTrack database migrations
 Documentation=file:/opt/patchtrack/docs/upgrade-rollback.md
-After=network-online.target postgresql-13.service
+After=network-online.target postgresql.service
 Wants=network-online.target
 Before=patchtrack@identity.service patchtrack@inventory.service \
     patchtrack@compliance.service patchtrack@reporting.service \
@@ -21,6 +21,7 @@ Type=oneshot
 RemainAfterExit=yes
 User=patchtrack
 Group=patchtrack
+Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=/etc/patchtrack/.env
 Environment=PYTHONPATH=/opt/patchtrack/services/common:/opt/patchtrack/services
 WorkingDirectory=/opt/patchtrack
