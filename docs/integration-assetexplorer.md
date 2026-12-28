@@ -14,10 +14,10 @@ introduced.
 - **Read-only.** PatchTrack never creates, updates or deletes an AssetExplorer
   record.
 - **No SSH, no agent.** Network access is one TCP/443 path from the inventory
-  container to the AssetExplorer API endpoint.
+  host to the AssetExplorer API endpoint.
 
 ```
-inventory container ──HTTPS GET──▶ AssetExplorer API :443
+inventory service ──HTTPS GET──▶ AssetExplorer API :443
 ```
 
 ## Endpoint and authentication
@@ -29,7 +29,7 @@ inventory container ──HTTPS GET──▶ AssetExplorer API :443
 | API build | AssetExplorer build 7700 or later (the documented V3 Assets API) |
 | Auth methods | `integration_key` → `AUTHORIZATION: <key>` (on-premise default); `bearer` → `Authorization: Bearer <token>`; `apikey` → `X-API-Key: <key>` |
 | Credential | `secret_ref` reference, e.g. `env:PATCHTRACK_ASSETEXPLORER_TOKEN` or `file:/etc/patchtrack/assetexplorer.token` |
-| TLS | `verify_tls=true`; the issuing CA must be trusted by the container |
+| TLS | `verify_tls=true`; the issuing CA must be trusted by the host |
 | Timeouts | `connect_timeout_s` (default 30), `read_timeout_s` (default 60) |
 | Page size | `page_size` (default 200; AssetExplorer caps one page at 100) |
 

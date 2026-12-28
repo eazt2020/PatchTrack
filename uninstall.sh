@@ -6,9 +6,9 @@
 #   sudo ./uninstall.sh --purge-data
 #
 # The uninstaller reads the manifest written by install.sh, so it knows which
-# paths, account, image and compose project that installation created. It keeps
-# data volumes unless --purge-data is given, and keeps any configuration file
-# the installer did not create.
+# paths, account, systemd units and local database that installation created.
+# It keeps the data directory and database unless --purge-data is given, and
+# keeps any configuration file the installer did not create.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

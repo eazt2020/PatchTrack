@@ -130,21 +130,27 @@ independent queries.
 
 ## 7. Deployment topology
 
-A single host, Docker Compose (or Podman Compose), with:
+A single host running RHEL 9 or Rocky 9, with:
 
-- `postgres` on a named volume;
-- seven application containers, all non-root, read-only root filesystem,
-  `no-new-privileges`, all capabilities dropped;
-- a one-shot `migrate` container gating the rest.
+- a local PostgreSQL 13+ cluster under `postgresql.service`;
+- five `patchtrack@` systemd instances and a `patchtrack-backup` worker, all
+  non-root with `ProtectSystem=strict`, an empty capability set and no
+  privilege escalation;
+- a one-shot `patchtrack-migrate.service` that every instance requires, so no
+  two services race on the same DDL.
 
 The gateway terminates TLS itself: on first start it generates a self-signed
-certificate, and an administrator can install the organisation's certificate
-from Settings, which is loaded into the live listener. Services behind it speak
-HTTP only on a loopback or private network; no service other than the gateway
-is published. Setting `PATCHTRACK_TLS_ENABLED=false` leaves termination to an
-external reverse proxy instead.
+certificate under `/var/lib/patchtrack/tls`, and an administrator can install
+the organisation's certificate from Settings, which is loaded into the live
+listener. The gateway binds the configured address (loopback by default); the
+four backends bind `127.0.0.1` only. Setting `PATCHTRACK_TLS_ENABLED=false`
+leaves termination to an external reverse proxy instead.
 
-See [install.md](install.md) and [offline-deployment.md](offline-deployment.md).
+The application tree is `/opt/patchtrack`, the runtime is
+`/opt/patchtrack-venv`, configuration and secrets are under
+`/etc/patchtrack`, and reports, backups, restore uploads, the Solaris inbox and
+TLS material are under `/var/lib/patchtrack`. See [install.md](install.md) and
+[offline-deployment.md](offline-deployment.md).
 
 ## 8. Deliberate limitations
 
@@ -157,8 +163,8 @@ See [install.md](install.md) and [offline-deployment.md](offline-deployment.md).
   service. The scheduler's advisory lock and the reporting idempotency keys
   make two instances safe, but horizontal scaling of the services is not a
   supported configuration.
-- **No object storage.** Report files live on a volume; the database holds
-  metadata and the SHA-256.
+- **No object storage.** Report files live in a directory on the host; the
+  database holds metadata and the SHA-256.
 - **Staleness is computed at evaluation time, from the source's `assessed_at`.**
   A source that silently stops updating a record will show as Stale, but
   PatchTrack cannot detect a source that lies about its own timestamp.

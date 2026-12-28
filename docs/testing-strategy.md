@@ -7,21 +7,21 @@ not a pytest or browser test.
 
 | Layer | Location | Needs | Count |
 |-------|----------|-------|-------|
-| Unit tests | `tests/unit/` | Nothing but Python | 542 |
+| Unit tests | `tests/unit/` | Nothing but Python | 500+ |
 | Component / API acceptance | `tests/api/acceptance.py` | a running stack and an administrator | 1 script, 63 checks |
 | Database integration tests | `tests/integration/` | PostgreSQL | 151 |
 | Browser end-to-end smoke | `tests/ui/smoke.py` | Playwright + Chromium + a running stack | 1 script, 14 routes |
 | User acceptance walkthrough | `tests/uat/acceptance.py` | Playwright + Chromium + populated data and a monthly snapshot | 1 script, 48 checks |
 | Performance and load | `tests/perf/load.py` | a running stack with seeded history | 1 script, 3 workloads |
 | Security acceptance | `tests/security/acceptance.py` | a running stack and an administrator | 1 script, 41 checks |
-| Deployment verification | manual procedure (§7) | Docker + RHEL/Rocky 9 | full stack |
+| Deployment verification | manual procedure (§7) | RHEL/Rocky 9 + PostgreSQL | full stack |
 
 Run:
 
 ```bash
-/opt/patchtrack-venv/bin/python -m pytest                       # 542 pass, 151 skip without a DB
+/opt/patchtrack-venv/bin/python -m pytest                       # unit pass; integration skips without a DB
 PATCHTRACK_TEST_DATABASE_URL='postgresql+psycopg://patchtrack@/patchtrack_test?host=/tmp' \
-  /opt/patchtrack-venv/bin/python -m pytest                     # 691 pass, 2 environmental skips
+  /opt/patchtrack-venv/bin/python -m pytest                     # unit + integration
 ```
 
 `pytest.ini` sets `testpaths = tests`, `--strict-markers` and fails on an
@@ -44,22 +44,20 @@ so the same command works on a build host without PostgreSQL.
 | `test_gateway_version.py` | 2 | `/api/version` and the FastAPI metadata both report the release from `PATCHTRACK_VERSION`, so the console and the API schema cannot display a hardcoded version |
 | `test_net.py` | 4 | Client addresses are canonicalised; header text, a list, and a CIDR are not addresses and become NULL rather than reaching an `inet` column |
 | `test_client_address.py` | 4 | The gateway ignores a browser-supplied `X-Forwarded-For`, uses the ASGI peer, and records NULL when the peer is not an address |
-| `test_container_entrypoint.py` | 6 | A command supplied by compose (the one-shot `migrate` job) is executed by the entrypoint rather than swallowed; a service start without `PATCHTRACK_SERVICE` still fails loudly; the command branch precedes the service check; the log level is lowercased for uvicorn; the build elevates for its ownership step and ends as uid 1001 |
-| `test_image_requirements.py` | 2 | Every third-party import in `services/` resolves to a distribution declared in `deploy/container/requirements.txt`, and `email-validator` is present for pydantic's `EmailStr` |
-| `test_systemd_units.py` | 14 | Each instance loads its own port file; no built-in port; migrations are a required predecessor unit; non-root, no capabilities, `ProtectSystem=strict`, `ReadWritePaths` limited to `/var/lib/patchtrack`; `--forwarded-allow-ips` is configurable and never `*`; no scheduler timer or tick unit is shipped |
-| `test_migrations.py` | 6 | The migration directory is found in both the source-tree layout and the image layout (`/opt/patchtrack/common/patchtrack_common` is one level shallower), the nearest ancestor wins, and a missing directory raises instead of reporting an empty schema as up to date |
+| `test_systemd_units.py` | 19 | Each instance loads its own port and host file; no built-in port; migrations are a required predecessor unit; the target groups the five instances and the backup worker; the compatibility unit starts and stops the target; the backup worker runs as the service account; non-root, no capabilities, `ProtectSystem=strict`, `ReadWritePaths` limited to `/var/lib/patchtrack`; `--forwarded-allow-ips` is configurable and never `*`; no scheduler timer or tick unit is shipped; no reference unit mentions a container runtime |
+| `test_migrations.py` | 6 | The migration directory is found in both the source-tree and installed-tree layouts, the nearest ancestor wins, and a missing directory raises instead of reporting an empty schema as up to date |
 | `test_cookie_policy.py` | 10 | Secure cookies are required for every non-loopback host by default; `always` and `never` behave as documented; an IPv6 loopback literal is recognised; `never` with `PRODUCTION` is refused at startup; an unknown policy value is rejected |
 | `test_server_sort.py` | 6 | The server list resolves a sort key through a fixed column table; an unknown key is a 422 rather than a silently ignored sort; rows with no value sort last in both directions; a hostname/id tie-break keeps paging stable |
 | `test_trend_periods.py` | 13 | Monthly, quarterly and yearly windows start on a real calendar period boundary; shifting back by N periods crosses year boundaries; labels read `Oct 26`, `Q4 2026`, `2026`; the basis table is the single source of truth for unit and default point count |
 | `test_period_keys.py` | 28 | The dashboard's period keys resolve to exact calendar windows: month, quarter and year begin and end on the right days (including 29 February and 31 December); malformed, out-of-range and lower-case quarter keys are rejected rather than rounded; keys and reader labels round-trip |
 | `test_seed_demo.py` | 5 | The five-year demo generator spans 60 months; every day's states add up to the in-scope population and its severity counts add up to the patch total; the monthly, quarterly and yearly series each contain both met and missed periods, plus a visible outage quarter; per-dimension group rows reconcile to the snapshot totals without exceeding any group's population; live hosts are assigned exactly one state |
-| `test_job_scripts.py` | 8 | The manual job runner authenticates as the `scheduler` principal with the service token and uses no password, cookie or gateway route; it detects container versus native deployment, supports both Docker and Podman container runtimes, and the native path runs the interpreter with `-I` |
+| `test_job_scripts.py` | 9 | The manual job runner authenticates as the `scheduler` principal with the service token and uses no password, cookie or gateway route; it uses the native loopback transport only, reads its port from `/etc/patchtrack/ports`, can read the token from the file-backed secret, and runs the interpreter with `-I` |
 | `test_tls.py` | 12 | A first start generates a usable self-signed pair with the key mode 0600; the listener context enforces TLS 1.2; existing material is never regenerated by a restart and an incomplete pair is refused; mismatched, expired, passphrase-protected and malformed material is refused before anything is written; an uploaded pair becomes current and is served by the live context on the next handshake; only the gateway builds a context, and disabled TLS touches no files |
-| `test_secret_files.py` | 13 | A `*_FILE` value supplies each supported credential and a required setting; the file wins over the environment while an explicit constructor value wins over both; only trailing line endings are removed, inner whitespace is kept; an empty file is an explicit empty value and an empty `_FILE` variable means unset; a missing file, a directory and an oversized file stop start-up without falling back; group/world-readable files are warned about without logging the secret; the opt-in Compose override mounts each application secret, masks the plain environment variables and uses the PostgreSQL password file |
+| `test_secret_files.py` | 12 | A `*_FILE` value supplies each supported credential and a required setting; the file wins over the environment while an explicit constructor value wins over both; only trailing line endings are removed, inner whitespace is kept; an empty file is an explicit empty value and an empty `_FILE` variable means unset; a missing file, a directory and an oversized file stop start-up without falling back; group/world-readable files are warned about without logging the secret; the native `.env` template and units point every secret at a file |
 | `test_serve.py` | 4 | The deployment launcher builds a TLS context only for the gateway with TLS enabled, generates the certificate on first launch, leaves other services and disabled deployments on plain HTTP, and defaults `--service` from `PATCHTRACK_SERVICE` |
-| `test_uninstaller.py` | 20 | Reads the installation manifest, refuses a manifest from another directory, a symlinked manifest, an image that is not PatchTrack, overlapping paths, an unknown runtime and an unknown installation mode; accepts an air-gap manifest and treats one without a mode as online; refuses a bundle inside the application directory; removes only installer-created configuration and empty directories; preserves operator files; recognises its own Docker proxy drop-in; and purges sample data only through the running stack's purge script, refusing a combined removal mode |
-| `test_upgrade.py` | 20 | The guided upgrade validates published source releases (3.0.3 and 3.0.7 are accepted; 3.0.5 and unpublished builds are refused) and target versions (no no-op, no downgrade, no withdrawn release, safe characters); it verifies the staged tree file for file, including missing, changed and stale files; it edits `PATCHTRACK_VERSION` in place while preserving mode and unrelated lines, appends it when absent, reads quoted proxy values from `.env`, derives the loopback probe address from bind/port/TLS settings, refuses a backup directory inside the deployment, places staging beside the installed tree, requires all four named `/readyz` services while ignoring informational entries, and constructs a simultaneous `up -d --force-recreate --remove-orphans` recreation (with `--pull never` in airgap and the systemd unit resumed) rather than a rolling start |
-| `test_installer.py` | 35 | The guided installer validates bind addresses, ports, certificate names and account names, rejecting email suffixes the identity service's `EmailStr` refuses; records the Docker, containerd and Podman data directories it created so rollback removes only those; refuses to install over its source tree or a non-empty target; renders an environment file with no bootstrap secrets; uses loopback for its own probe when published on all interfaces; reverses recorded actions in order; refuses to remove a protected system path; verifies the bootstrap administrator's authenticated session against a local HTTPS gateway, including the refusal when that session belongs to another account; validates proxy URLs, redacts proxy credentials, renders the service proxy environment and escapes systemd specifiers in the Docker proxy drop-in; renders a `patchtrack.service` that owns the Compose stack with the recorded install path and Docker or Podman runtime, and recognises only its own unit; parses and validates sample-data flags and environment variables and builds a one-off container that mounts secrets and scripts read-only; and in air-gap mode verifies bundle checksums, requires the required archives to be listed while tolerating a removed optional archive, refuses a bundle overlapping the install directories, skips registry probes, loads and tags the supplied images, and skips the build; preflight output shows a `how to fix` line for failed and warning checks only |
+| `test_uninstaller.py` | 8 | Reads the native installation manifest, refuses a symlinked manifest and a manifest from the container deployment, preserves operator files in the configuration directory, removes only installer-created configuration and the application tree, and exposes the documented native options (`--purge-data`, `--purge-sample-data`, `--keep-account`) |
+| `test_upgrade.py` | 15 | The native upgrader validates published source releases (3.0.3 and 3.0.7 are accepted; 3.0.5 and unpublished builds are refused) and target versions (no no-op, no downgrade, no withdrawn release, safe characters); it verifies the staged tree file for file, including missing, changed and stale files while ignoring runtime state; it edits `PATCHTRACK_VERSION` in place while preserving mode and unrelated lines, appends it when absent, reads quoted proxy values from `.env`, derives the loopback probe address from bind/port/TLS settings, refuses a backup directory inside the deployment, places staging beside the installed tree and virtualenv, and points the maintenance connection at the `postgres` database |
+| `test_installer.py` | 35 | The guided installer validates bind addresses, ports, certificate names, account names, database URLs and proxy URLs, rejecting email suffixes the identity service's `EmailStr` refuses; refuses to install over its source tree or a non-empty target; renders a native environment file with no bootstrap secrets and file-backed credential paths; renders the gateway and backend port files with separate hosts; renders the native target, instance, migration, backup and compatibility units, and recognises only its own unit; uses loopback for its own probe when published on all interfaces; reverses recorded actions in order and stops every instance before removing the template; refuses to remove a protected system path; verifies the bootstrap administrator's authenticated session against a local HTTPS gateway, including the refusal when that session belongs to another account; parses and validates sample-data flags and environment variables; preflight output shows a `how to fix` line for failed and warning checks only; validates a local RPM directory for the air-gap path and installs it with every dnf repository disabled; the offline bundle builder covers the release, hashed wheels and RPMs; and the Docker deployment files are gone |
 | `test_solaris_ssh.py` | 8 | Multi-target collection with one host failing without stopping the rest; stable target-based source refs; pinned host-key match, mismatch and unpinned refusal; Solaris 10 baseline diff including minimum revisions, embedded revisions, obsoletes and the no-baseline case |
 | `test_integration_probe.py` | 11 | Each connector's Test configuration probe uses one page, succeeds on a documented response, reports 401/403 as an authentication failure, rejects a malformed payload and raises rather than silently returning an empty collection; with no Solaris SSH targets the probe checks the inbox exists and every document parses (an SSH target probe is covered by `test_solaris_ssh.py`) |
 | `test_backup_worker.py` | 10 | The archive worker's script parses and fails fast with a private umask; the dump excludes live session tables and the backup queue; the archive is published only after its digest is known; temporary files are excluded from the report archive and retention never follows a path out of the backup directory; the retention setting is bounded; an archive path outside the configured directory is refused; the `reporting.backup` job is registered |
@@ -432,7 +430,7 @@ Run it last on a throwaway stack: it creates a probe account and deliberately
 trips the login throttle for the client address, which affects later sign-ins
 from that address for fifteen minutes.
 
-The runtime pins in `deploy/container/requirements.txt` are also scanned with
+The runtime pins in `deploy/requirements/requirements.txt` are also scanned with
 `pip-audit`; the hashed lock is regenerated with `pip-compile`. This pass moved
 `paramiko` to 5.1.0 and `python-multipart` to 0.0.33 after known advisories and
 reran the affected connector and gateway tests.
@@ -465,9 +463,11 @@ Twenty-two real defects, all fixed:
    enforced by a gateway 403 on every proxied route, satisfiable through
    `POST /auth/change-password`, and prompted for in the UI.
 
-The container defects below were all found by the first full compose run
-(section 7); none of them was caught by the code-level suite, which is why the
-delivery path now has its own tests.
+The container defects below were all found by the first full compose run of
+the earlier deployment; they are retained as history. The container path has
+since been removed in favour of the native systemd deployment, so the file and
+test names in this subsection refer to the code as it was then, not to the
+current tree.
 
 7. **The image would not build.** UBI9's python image sets `USER 1001`, so the
    ownership step ran unprivileged and failed.
@@ -564,8 +564,8 @@ delivery path now has its own tests.
 | Real AssetExplorer / Satellite / SCCM field names | **Unverified.** The mapping is configuration-driven precisely because the installation's field names are unknown. See the verification checklist in each integration document. |
 | Email delivery | **Not tested against a real SMTP server.** `send_report_email` returns `skipped` when unconfigured; the failure path is exercised only by inspection. |
 | PDF visual layout | **Not asserted.** Tests check validity, size, EOF and digest, not whether a table overflows. Review a generated report visually after any change to `pdf.py`. |
-| Docker Engine topology | **Executed under Podman 5.8.2, not Docker Engine.** The same compose file brought the stack up end to end; Docker's own label and health-check handling should be confirmed on the target. |
-| SELinux enforcing | **Exercised with Podman on an enforcing host** (`:Z` mounts worked without `setenforce`), not with the Docker daemon's relabelling. |
+| Native systemd topology | **Not installed on this build host.** The installer, units and uninstaller are unit-tested; a full install, upgrade and uninstall must be run on the target RHEL/Rocky 9 host. |
+| SELinux enforcing | **Not exercised on this build host** because no deployed services exist here. The units use standard `var_lib_t` data directories and require no relabelling. |
 | Performance at scale | **Measured on demo scale only.** `tests/perf/load.py` was run against 100 assets and five years of synthetic history, not a production estate or network. Capacity planning still needs a representative dataset; estimates are in [architecture.md](architecture.md). |
 
 These gaps are the reason [install.md](install.md) includes a verification
@@ -575,13 +575,15 @@ step and each integration document ends with a checklist.
 
 | Step | Pass condition |
 |------|----------------|
-| `docker compose build` | Image builds from UBI9 python-312 |
-| `docker compose up -d` | postgres healthy, migrate exits 0, five services healthy |
-| `/readyz` on each port | 200 |
+| `sudo ./install.sh --check` | Every required preflight check passes |
+| `sudo ./install.sh` | Database, account, virtualenv and units installed; services started and verified |
+| `systemctl status 'patchtrack@*' patchtrack-backup` | Every instance and the worker active |
+| `/readyz` on the gateway | 200 and `status: ready` |
 | Sign in | Succeeds; bootstrap form gone |
 | Generate a report | `completed`, download digest matches |
-| `ausearch -m avc -ts recent` | No denials for the containers |
-| Reboot the host, `docker compose up -d` | Everything returns healthy; snapshots and schedules intact |
+| `ausearch -m avc -ts recent` | No denials for the service account |
+| Reboot the host | Everything returns healthy; snapshots and schedules intact |
+| `sudo ./upgrade.sh --check` | Preflight passes against the installed release |
 | `sha256sum` of a report before and after restart | Unchanged |
 
 ## 8. Adding a test
@@ -602,7 +604,7 @@ A suitable CI job:
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -r deploy/container/requirements-dev.txt
+pip install -r deploy/requirements/requirements-dev.txt
 python -m pytest -q                    # unit; integration skips without a DB
 ```
 

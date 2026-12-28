@@ -3,8 +3,7 @@
 ## 1. Daily checks (5 minutes)
 
 ```bash
-cd /opt/patchtrack
-docker compose ps
+systemctl status 'patchtrack@*' patchtrack-backup --no-pager
 curl -fsSk https://127.0.0.1:8005/healthz
 ```
 
@@ -34,8 +33,8 @@ Red flags:
 | `/healthz` | Process is up |
 | `/readyz` | Process can reach PostgreSQL |
 
-`readyz` is the one to use in monitoring; `healthz` is for the container
-`HEALTHCHECK`.
+`readyz` is the one to use in monitoring; `healthz` is the process liveness
+check.
 
 ```bash
 for port in 8001 8002 8003 8004 8005; do
@@ -99,14 +98,12 @@ run records `audit.purged` with the number deleted.
 ### Run a job by hand
 
 `scripts/patchtrack-job.sh` runs one named job (`sync <integration>`, `daily`,
-`tick`, `purge`, `audit-purge`) against a running deployment. It detects the
-deployment per call: `docker compose exec` (or `podman-compose exec` / `podman
-exec`, the usual runtime on RHEL and Rocky) into the service's own container
-where one is running, otherwise a direct request to `127.0.0.1:$PORT`.
-`PATCHTRACK_MODE=container|native` overrides the detection;
-`PATCHTRACK_CONTAINER_CLI=docker|podman` pins the runtime when both are
-installed. It presents the shared service token and exits non-zero when the
-job reports a failure.
+`tick`, `purge`, `audit-purge`) against a running deployment. It calls the
+owning service on `127.0.0.1:$PORT`, reads the port from
+`/etc/patchtrack/ports/<service>`, and presents the shared service token from
+`PATCHTRACK_SERVICE_TOKEN` or `/etc/patchtrack/secrets/service_token`. Run it as
+root or as the `patchtrack` account. It exits non-zero when the job reports a
+failure.
 
 A scheduled job is not executed by this script; it calls the same service
 function the scheduler calls, so a manual run is equivalent to a due run.
@@ -158,8 +155,8 @@ certificate (with its chain) and unencrypted private key. The pair is validated
 before it replaces anything, and new connections use it immediately — no
 restart. Do this before the expiry date shown on the tab.
 
-The private key is on disk at `/var/lib/patchtrack/tls/server.key` (mode 0600)
-inside the `tls` volume. To inspect the served certificate without trusting it:
+The private key is on disk at `/var/lib/patchtrack/tls/server.key` (mode 0600,
+owned by `patchtrack`). To inspect the served certificate without trusting it:
 
 ```bash
 openssl s_client -connect 127.0.0.1:8005 -servername patchtrack.example.com \
@@ -288,34 +285,40 @@ Only if AssetExplorer has not already retired it. **Inventory → server →
 Exclude**, with a reason. The asset leaves the denominator, retains its
 history, and the exclusion is audited. Prefer fixing AssetExplorer.
 
-## 5. Running natively under systemd
+## 5. Running as systemd services
 
-If containers are prohibited, run each service as a systemd unit. The units
-are in `deploy/systemd/`; the templates in this section are copied from them,
-so the repository is the source of truth if the two ever drift.
+This is the supported deployment. The units are in `deploy/systemd/`; the
+installer writes host-specific copies to `/etc/systemd/system/`.
 
 `patchtrack@.service` takes the instance name (`%i`) as the service directory
 under `/opt/patchtrack/services`. Migration is a separate oneshot unit that
 every instance requires, so two services never race on DDL and a failed
-migration leaves the services down rather than half-migrated:
+migration leaves the services down rather than half-migrated.
+`patchtrack-backup.service` runs the archive worker, and `patchtrack.target`
+groups all of them:
 
 ```bash
-sudo install -m 0644 deploy/systemd/patchtrack@.service \
-  deploy/systemd/patchtrack-migrate.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/patchtrack.target \
+  deploy/systemd/patchtrack.service deploy/systemd/patchtrack@.service \
+  deploy/systemd/patchtrack-migrate.service \
+  deploy/systemd/patchtrack-backup.service /etc/systemd/system/
 sudo install -d -m 0755 /etc/patchtrack/ports
 for spec in identity:8001 inventory:8002 compliance:8003 reporting:8004 gateway:8005; do
-  printf 'PORT=%s\n' "${spec#*:}" | sudo tee "/etc/patchtrack/ports/${spec%%:*}" >/dev/null
+  name="${spec%%:*}"; port="${spec#*:}"; host=127.0.0.1
+  [ "$name" = gateway ] && host=0.0.0.0
+  printf 'PORT=%s\nHOST=%s\n' "$port" "$host" \
+    | sudo tee "/etc/patchtrack/ports/$name" >/dev/null
 done
 sudo systemctl daemon-reload
 sudo systemctl enable --now patchtrack-migrate.service
-sudo systemctl enable --now patchtrack@identity patchtrack@inventory \
-  patchtrack@compliance patchtrack@reporting patchtrack@gateway
+sudo systemctl enable --now patchtrack.target patchtrack-backup.service
 ```
 
-The unit has **no** port default: a missing `/etc/patchtrack/ports/<instance>`
-is a start-up failure, not a service listening on an unintended port. The
-environment comes from `/etc/patchtrack/.env` (mode 0600, root:patchtrack),
-including `PATCHTRACK_FORWARDED_IPS` for `--forwarded-allow-ips`.
+The unit has **no** port or host default: a missing
+`/etc/patchtrack/ports/<instance>` is a start-up failure, not a service
+listening on an unintended port. The environment comes from
+`/etc/patchtrack/.env` (mode 0640, root:patchtrack), including
+`PATCHTRACK_FORWARDED_IPS` for `--forwarded-allow-ips`.
 
 What the unit enforces, so you do not have to add it back:
 
@@ -337,9 +340,9 @@ write access via a group. Do not set the units to `permissive`.
 
 ## 6. Log rotation
 
-Containers use the json-file driver with `max-size: 20m`, `max-file: 5`. For
-native mode, systemd's journal handles rotation; set
-`SystemMaxUse=2G` in `/etc/systemd/journald.conf`.
+systemd's journal handles rotation; set `SystemMaxUse=2G` in
+`/etc/systemd/journald.conf` and `journalctl --vacuum-size=2G` to apply it
+immediately. PostgreSQL keeps its own log in the data directory.
 
 `install.sh`, `upgrade.sh` and `uninstall.sh` each leave a complete run log in
 `/var/log/patchtrack/` with 90-day retention. [logging.md](logging.md) covers
@@ -352,9 +355,8 @@ defect and report it.
 ## 7. Restart and maintenance
 
 ```bash
-cd /opt/patchtrack
-docker compose restart gateway            # after a config change to the gateway only
-docker compose up -d --force-recreate     # after changing .env
+sudo systemctl restart patchtrack@gateway          # after a gateway-only change
+sudo systemctl restart patchtrack.target patchtrack-backup  # after changing .env
 ```
 
 Maintenance that requires downtime: schema migrations, a database restore, and
@@ -365,7 +367,7 @@ is read once at start-up.
 For a planned stop and start, follow the order in
 [start-stop.md](start-stop.md): the gateway first, the backend services next,
 then PostgreSQL. That page also covers the stop grace period, what happens to
-scheduled work across a stop, and recovery from a host or container that was
+scheduled work across a stop, and recovery from a host or process that was
 killed rather than stopped.
 
 ## 8. Monitoring to configure
@@ -376,7 +378,7 @@ killed rather than stopped.
 | `inventory.sync_runs` last success age | > 2× the configured interval → alert |
 | Repeated `failed` sync runs | 3 in a row → alert |
 | `compliance.asset_compliance` unknown+stale share | Sudden rise → investigate |
-| Disk (`/var/lib/docker`, report volume) | > 80% |
+| Disk (`/var/lib/patchtrack`, PostgreSQL data) | > 80% |
 | Backup job exit code | Non-zero → alert, and treat as no backup |
 | `reporting.reports` stuck in `generating` | > 1 hour → investigate |
 
@@ -391,10 +393,11 @@ not: its listener is published to operators.
 | `patchtrack_service_uptime_seconds` | Restart detection |
 | `up{job="patchtrack"}` | Scrape failure, the closest thing to `/readyz` |
 
-Start the bundled scraper with `docker compose --profile monitoring up -d
-prometheus`; it loads `deploy/monitoring/alerts.yml`. The metrics endpoint is
-unauthenticated by design (a scraper has no session), so keep the service
-ports on the internal network and never proxy `/metrics` through the gateway.
+Run Prometheus as a separate service with `deploy/monitoring/prometheus.yml`
+and `alerts.yml`. It
+scrapes the four backends on loopback. The metrics endpoint is unauthenticated
+by design (a scraper has no session), so keep the backend ports on loopback and
+never proxy `/metrics` through the gateway.
 
 Business signals that are not yet exported as gauges — last successful
 collection age, consecutive failed runs, reports stuck in `generating` — remain
@@ -405,13 +408,14 @@ query-based; use a scheduled `psql` probe or the Operational health screen.
 Before raising an incident, gather:
 
 ```bash
-cd /opt/patchtrack
-docker compose ps
-docker compose logs --since 1h --no-color > /tmp/patchtrack-logs.txt
-docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
+systemctl status 'patchtrack@*' patchtrack-backup --no-pager
+journalctl -u 'patchtrack@*' -u patchtrack-backup --since '1 hour ago' \
+  --no-pager > /tmp/patchtrack-logs.txt
+URL=$(sudo cat /etc/patchtrack/secrets/database_url | sed 's/+psycopg//')
+sudo -u patchtrack psql "$URL" -c \
   "SELECT integration_key, status, started_at, error_summary
      FROM inventory.sync_runs ORDER BY started_at DESC LIMIT 10;"
-docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
+sudo -u patchtrack psql "$URL" -c \
   "SELECT version, applied_at FROM shared.schema_migrations ORDER BY version;"
 ```
 

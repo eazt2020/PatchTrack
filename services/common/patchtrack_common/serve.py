@@ -1,4 +1,4 @@
-"""Service launcher used by the container entrypoint and the systemd unit.
+"""Service launcher used by the systemd instance units.
 
 It starts uvicorn exactly as the documented CLI would, with one addition: when
 the gateway is configured for TLS, it builds the listener context, generating a

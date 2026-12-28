@@ -67,7 +67,7 @@ start() {
   printf '%s\n' "$BIND" >"$RUN/bind"
   printf '%s\n' "$SCHEME" >"$RUN/scheme"
 
-  /opt/patchtrack-venv/bin/python -m patchtrack_common.migrate
+  "$VENV/bin/python" -m patchtrack_common.migrate
 
   for spec in identity:8001 inventory:8002 compliance:8003 reporting:8004 gateway:8005; do
     name="${spec%%:*}"; port="${spec##*:}"

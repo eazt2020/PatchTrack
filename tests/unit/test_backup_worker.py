@@ -1,9 +1,9 @@
 """Static safety checks for the backup worker and its configuration.
 
-The worker is a shell script run inside the PostgreSQL image, so the useful
+The worker is a shell script run by `patchtrack-backup.service`, so the useful
 unit-level guarantees are about what it refuses to do: dump with the wrong
-exclusions, write outside the volume, or publish a file before its digest and
-database row exist.
+exclusions, write outside the backups directory, or publish a file before its
+digest and database row exist.
 """
 
 from __future__ import annotations

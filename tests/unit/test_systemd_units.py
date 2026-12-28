@@ -40,7 +40,13 @@ def read_unit(name: str) -> configparser.ConfigParser:
 
 def test_the_expected_units_are_present():
     names = {p.name for p in UNIT_DIR.iterdir()}
-    assert {"patchtrack@.service", "patchtrack-migrate.service"} <= names
+    assert {
+        "patchtrack.service",
+        "patchtrack.target",
+        "patchtrack@.service",
+        "patchtrack-migrate.service",
+        "patchtrack-backup.service",
+    } <= names
 
 
 def test_no_scheduler_timer_or_tick_unit_is_shipped():
@@ -51,7 +57,7 @@ def test_no_scheduler_timer_or_tick_unit_is_shipped():
     assert "patchtrack-tick.timer" not in names
 
 
-def test_each_service_instance_gets_its_own_port():
+def test_each_service_instance_gets_its_own_port_and_host():
     unit = read_unit("patchtrack@.service")
     env_files = unit["Service"]["EnvironmentFile"].split()
     assert "/etc/patchtrack/ports/%i" in env_files, (
@@ -61,6 +67,9 @@ def test_each_service_instance_gets_its_own_port():
     assert "PORT=" not in unit["Service"].get("Environment", ""), (
         "a hard-coded PORT would be shared by all five instances"
     )
+    exec_start = unit["Service"]["ExecStart"]
+    assert "--host ${HOST}" in exec_start
+    assert "--port ${PORT}" in exec_start
 
 
 def test_the_instance_name_selects_the_service_directory():
@@ -102,9 +111,46 @@ def test_the_forwarded_allow_ips_is_configurable_not_wildcarded():
     assert "--forwarded-allow-ips *" not in exec_start
 
 
-@pytest.mark.parametrize("name", ["patchtrack@.service", "patchtrack-migrate.service"])
+@pytest.mark.parametrize("name", [
+    "patchtrack.service",
+    "patchtrack.target",
+    "patchtrack@.service",
+    "patchtrack-migrate.service",
+    "patchtrack-backup.service",
+])
 def test_units_declare_an_install_section(name: str):
     assert read_unit(name)["Install"]["WantedBy"] == "multi-user.target"
+
+
+def test_the_target_groups_the_five_services_and_the_backup_worker():
+    unit = read_unit("patchtrack.target")
+    wants = unit["Unit"]["Wants"].split()
+    for service in SERVICES:
+        assert f"patchtrack@{service}.service" in wants
+    assert "patchtrack-backup.service" in wants
+
+
+def test_the_application_unit_starts_the_target():
+    service = read_unit("patchtrack.service")["Service"]
+    assert service["Type"] == "oneshot"
+    assert service["ExecStart"] == "/usr/bin/systemctl start patchtrack.target"
+    assert service["ExecStop"] == "/usr/bin/systemctl stop patchtrack.target"
+
+
+def test_the_backup_worker_runs_as_the_service_account():
+    service = read_unit("patchtrack-backup.service")["Service"]
+    assert service["User"] == "patchtrack"
+    assert "backup-worker.sh" in service["ExecStart"]
+    assert service["EnvironmentFile"] == "/etc/patchtrack/.env"
+
+
+def test_the_reference_units_contain_no_container_runtime():
+    for path in UNIT_DIR.iterdir():
+        if path.is_file():
+            text = path.read_text()
+            assert "docker" not in text.lower()
+            assert "podman" not in text.lower()
+            assert "compose" not in text.lower()
 
 
 def test_the_migration_unit_is_a_oneshot():

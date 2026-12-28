@@ -5,8 +5,8 @@
 #
 # The install.sh, upgrade.sh and uninstall.sh wrappers use this so a run leaves
 # evidence on disk even when the operator only saw a terminal. The log contains
-# everything the tool prints, including output inherited from dnf, the container
-# runtime and psql. It never contains environment files or generated secrets;
+# everything the tool prints, including output inherited from dnf, systemctl
+# and psql. It never contains environment files or generated secrets;
 # passwords are read from the terminal without echo and are not printed.
 #
 # Location: $PATCHTRACK_LOG_DIR, or /var/log/patchtrack. If that is not

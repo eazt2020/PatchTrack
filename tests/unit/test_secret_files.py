@@ -14,7 +14,6 @@ import logging
 from pathlib import Path
 
 import pytest
-import yaml
 
 from patchtrack_common.config import Settings
 from patchtrack_common.secret_files import SECRET_FILE_FIELDS
@@ -154,31 +153,23 @@ def test_an_exposed_secret_file_is_reported(monkeypatch, tmp_path, caplog):
     assert "j" * 40 not in caplog.text
 
 
-def test_the_compose_override_mounts_every_application_secret():
+def test_the_native_template_points_every_secret_at_a_file():
     root = Path(__file__).resolve().parents[2]
-    override = yaml.safe_load((root / "docker-compose.secrets.yml").read_text())
+    template = (root / ".env.example").read_text()
 
-    assert set(override["secrets"]) == {
-        "database_url", "jwt_secret", "service_token", "postgres_password",
-    }
-    for service in (
-        "migrate", "identity", "inventory", "compliance", "reporting", "gateway",
-    ):
-        environment = override["services"][service]["environment"]
-        assert environment["PATCHTRACK_DATABASE_URL_FILE"] == "/run/secrets/database_url"
-        assert environment["PATCHTRACK_JWT_SECRET_FILE"] == "/run/secrets/jwt_secret"
-        assert environment["PATCHTRACK_SERVICE_TOKEN_FILE"] == "/run/secrets/service_token"
-        # The plain values must not be inherited into the container environment.
-        assert environment["PATCHTRACK_DATABASE_URL"] == ""
-        assert environment["PATCHTRACK_JWT_SECRET"] == ""
-        assert environment["PATCHTRACK_SERVICE_TOKEN"] == ""
-        assert set(override["services"][service]["secrets"]) == {
-            "database_url", "jwt_secret", "service_token",
-        }
+    assert "PATCHTRACK_DATABASE_URL_FILE=/etc/patchtrack/secrets/database_url" in template
+    assert "PATCHTRACK_JWT_SECRET_FILE=/etc/patchtrack/secrets/jwt_secret" in template
+    assert "PATCHTRACK_SERVICE_TOKEN_FILE=/etc/patchtrack/secrets/service_token" in template
+    assert "PATCHTRACK_SECRETS_KEY_FILE=/etc/patchtrack/secrets/secrets_key" in template
+    # The plain values are documented as a manual fallback, not shipped filled.
+    assert "PATCHTRACK_JWT_SECRET=CHANGE_ME" in template
+    assert "dock" not in template.lower()
+    assert "compose" not in template.lower()
 
-    postgres = override["services"]["postgres"]
-    assert postgres["environment"]["POSTGRES_PASSWORD_FILE"] == (
-        "/run/secrets/postgres_password"
-    )
-    assert postgres["environment"]["POSTGRES_PASSWORD"] == ""
-    assert postgres["secrets"] == ["postgres_password"]
+
+def test_both_native_units_read_the_shared_environment_file():
+    root = Path(__file__).resolve().parents[2]
+    for name in ("patchtrack@.service", "patchtrack-backup.service",
+                 "patchtrack-migrate.service"):
+        text = (root / "deploy" / "systemd" / name).read_text()
+        assert "EnvironmentFile=/etc/patchtrack/.env" in text

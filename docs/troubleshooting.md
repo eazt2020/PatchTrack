@@ -12,25 +12,25 @@ restart, [start-stop.md](start-stop.md) gives the graceful order.
 ## Services do not start
 
 ```
-Container patchtrack-identity-1  Error
+patchtrack@identity.service: Failed with result 'exit-code'
 ```
 
 ```bash
-cd /opt/patchtrack
-docker compose logs identity | tail -40
+sudo systemctl status 'patchtrack@*' --no-pager
+sudo journalctl -u patchtrack@identity --since '10 minutes ago'
 ```
 
 | Message | Cause | Fix |
 |---------|-------|-----|
-| `PATCHTRACK_DATABASE_URL` validation error | Variable missing or empty | Set it in `/etc/patchtrack/.env` |
-| `jwt_secret: Field required` / `too short` | Secret missing or < 32 chars | `openssl rand -hex 32` |
-| `password authentication failed` | DB password mismatch with `POSTGRES_PASSWORD` | Make the two identical, restart postgres **then** services |
-| `connection refused` to `postgres:5432` | Started before postgres was healthy | `docker compose up -d postgres`, wait for healthy, then `docker compose up -d` |
-| `relation "shared.schema_migrations" does not exist` | Migrations not run | `docker compose run --rm migrate` |
-| `PATCHTRACK_SERVICE is required` | Entrypoint used outside compose | Set it, or use compose |
+| `PATCHTRACK_DATABASE_URL` validation error | Variable missing or empty | Check the `*_FILE` path in `/etc/patchtrack/.env` and that the secret file is readable by `patchtrack` |
+| `jwt_secret: Field required` / `too short` | Secret missing or < 32 chars in `secrets/jwt_secret` | `openssl rand -hex 32` into that file; restart the service |
+| `password authentication failed` | Database role password differs from `secrets/database_url` | Update the role password and the secret file together, then restart the services |
+| `connection refused` to `127.0.0.1:5432` | PostgreSQL is not running | `systemctl start postgresql`; check `pg_isready` |
+| `relation "shared.schema_migrations" does not exist` | Migrations not run | `systemctl restart patchtrack-migrate.service` |
+| `PATCHTRACK_SERVICE is required` | Started outside the instance unit | Start it with `systemctl start patchtrack@<service>` |
 
-The `migrate` container exiting non-zero blocks every dependent service by
-design. Check its log first.
+`patchtrack-migrate.service` failing blocks every instance by design. Check
+`journalctl -u patchtrack-migrate` first.
 
 ## Migrations fail
 
@@ -66,33 +66,39 @@ Another connection holds a lock. Stop the services, identify the holder with
 The token has expired or the reference resolves to nothing.
 
 ```bash
-docker compose exec -T inventory python -c \
-  "from patchtrack_common.secrets import resolve; print(bool(resolve('env:PATCHTRACK_ASSETEXPLORER_TOKEN')))"
+sudo systemctl cat patchtrack@inventory
+sudo grep -n PATCHTRACK_ASSETEXPLORER_TOKEN /etc/patchtrack/.env \
+  /etc/systemd/system/patchtrack@.service.d/*.conf 2>/dev/null
 ```
 
-`False` means the environment variable is not visible **inside the container**.
-Check `.env` and restart the service (`docker compose up -d --force-recreate inventory`).
+If neither file names the variable, it is not visible **in the service's
+environment**. Add it to a systemd drop-in for `patchtrack@.service` (or use a
+`file:/path` reference) and restart the service.
 
 ### `request failed: [SSL: CERTIFICATE_VERIFY_FAILED]`
 
-The issuing CA is not trusted inside the container. Do the right thing:
+The issuing CA is not trusted by the service. Do the right thing:
 
 ```bash
 sudo cp enterprise-root-ca.crt /etc/pki/ca-trust/source/anchors/
 sudo update-ca-trust extract
+sudo systemctl restart patchtrack@inventory
 ```
 
-and mount the host trust store into the service, or add the CA to the image at
-build time. **Do not** set `verify_tls=false` to work around it; that is
-audited and is the wrong answer for a production system.
+The services use the host trust store. **Do not** set `verify_tls=false` to
+work around it; that is audited and is the wrong answer for a production
+system.
 
 ### `assetexplorer` sync succeeds but creates zero assets
 
 The response shape does not match the connector's field map. Fetch one record
 and compare:
 
+Export the same token in your shell first (`PATCHTRACK_ASSETEXPLORER_TOKEN=...`):
+
 ```bash
-docker compose exec -T inventory python - <<'PY'
+sudo -u patchtrack --preserve-env=PATCHTRACK_ASSETEXPLORER_TOKEN \
+  /opt/patchtrack-venv/bin/python - <<'PY'
 import json, os, urllib.request
 req = urllib.request.Request("https://assetexplorer.example.com/api/v3/assets/servers?page=1&size=1",
     headers={"Authorization": f"Bearer {os.environ['PATCHTRACK_ASSETEXPLORER_TOKEN']}"})
@@ -166,7 +172,7 @@ A generation crashed between the status update and the final write. Look at the
 reporting log; then retry the report, which re-renders the same snapshot.
 
 ```bash
-docker compose logs reporting | grep -i "report generation" | tail
+sudo journalctl -u patchtrack@reporting --since today | grep -i "report generation" | tail
 ```
 
 ### `failed` with "Generated PDF is implausibly small" or "PDF is truncated"
@@ -198,9 +204,9 @@ invalidates a report.
 
 ### Report downloads 404 after a restore
 
-The metadata row exists but the file is not on the volume. Restore the report
-volume from the same backup point (see
-[backup-restore.md](backup-restore.md#42-restore-the-report-volume)).
+The metadata row exists but the file is not in the report directory. Restore
+the directory from the same backup point (see
+[backup-restore.md](backup-restore.md)).
 
 ## Browser problems
 
@@ -298,9 +304,9 @@ Never the answer: `verify_tls=false`, `sslmode=disable`, or
 
 The answer is one of:
 
-1. Install the issuing CA into the trust store the service uses
-   (`/etc/pki/ca-trust/source/anchors/` + `update-ca-trust`), and mount it into
-   the container.
+1. Install the issuing CA into the host trust store
+   (`/etc/pki/ca-trust/source/anchors/` + `update-ca-trust`) and restart the
+   service.
 2. Use the correctly issued certificate for the hostname being contacted — a
    certificate for the load balancer's name is not valid for the node behind it.
 3. Confirm SNI and the `Host` header match the certificate.
@@ -320,12 +326,12 @@ Common cases:
 
 | Denial | Cause | Fix |
 |--------|-------|-----|
-| Container cannot write the report volume | Volume not relabelled | Ensure `:Z` on the bind mount (already in `docker-compose.yml`) |
-| Container cannot read a credential file | File not relabelled or mode too open | `sudo chcon -t container_file_t /etc/patchtrack/secrets/satellite.password`, mode 0600 |
-| Native install cannot write `/var/lib/patchtrack` | Wrong type or ownership | `sudo chown -R patchtrack:patchtrack`, keep `var_lib_t` |
+| Service cannot write `/var/lib/patchtrack` | Wrong ownership or a non-default path | `sudo chown -R patchtrack:patchtrack /var/lib/patchtrack`; keep the `var_lib_t` label |
+| Service cannot read a credential file | Mode too open or wrong owner | `sudo chown patchtrack:patchtrack`, mode 0600 |
+| Gateway cannot bind port 8005 | A custom SELinux policy restricts the port | Run the gateway on a port already in `http_port_t`, or add the port as a local policy exception |
 
 Do **not** run `setenforce 0`. If you cannot resolve a denial, capture the AVC,
-the container's mount list and `ls -Z` of the path, and escalate.
+`ls -Z` of the path and the unit's `ReadWritePaths`, and escalate.
 
 ## Slow or heavy collection
 
@@ -338,12 +344,13 @@ the container's mount list and `ls -Z` of the path, and escalate.
 ## Getting a good bug report
 
 ```bash
-cd /opt/patchtrack
-docker compose ps
-docker compose logs --since 1h --no-color > /tmp/patchtrack-logs.txt
-docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
+systemctl status 'patchtrack@*' patchtrack-backup --no-pager
+journalctl -u 'patchtrack@*' -u patchtrack-backup --since '1 hour ago' \
+  --no-pager > /tmp/patchtrack-logs.txt
+URL=$(sudo cat /etc/patchtrack/secrets/database_url | sed 's/+psycopg//')
+sudo -u patchtrack psql "$URL" -c \
   "SELECT version, applied_at FROM shared.schema_migrations ORDER BY version;"
-docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
+sudo -u patchtrack psql "$URL" -c \
   "SELECT integration_key, status, started_at, error_summary
      FROM inventory.sync_runs ORDER BY started_at DESC LIMIT 10;"
 ```

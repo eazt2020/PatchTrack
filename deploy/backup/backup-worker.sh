@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # PatchTrack data-archive worker.
 #
-# Runs in a container built from the same PostgreSQL image as the database, so
-# pg_dump always matches the server major version. It polls
-# shared.backup_runs for a queued request and turns it into one self-describing
-# archive:
+# Runs as the PatchTrack service account under its own systemd unit, using the
+# host's pg_dump/pg_restore (installed from the same PostgreSQL stream as the
+# server, so the major versions match). It polls shared.backup_runs for a
+# queued request and turns it into one self-describing archive:
 #
 #   manifest.json     format, application/schema version, digests, counts
 #   database.dump     pg_dump custom format (schema + data)
@@ -234,13 +234,13 @@ Restore only into a PatchTrack installation of the same release (compare the
 application and schema versions above). Full steps are in
 docs/backup-restore.md, section "Restore an in-app data archive".
 
-Short form, as root from the PatchTrack application directory:
+Short form, as root:
   1. Stop writers:
-       docker compose stop gateway identity inventory compliance reporting backup
+       systemctl stop patchtrack.service patchtrack.target
   2. Restore the database into a new database, verify it, then rename it over
      the old one. Do not restore straight over a running database.
-  3. Extract reports.tar.gz into the reports volume.
-  4. Start the stack with: docker compose up -d
+  3. Extract reports.tar.gz into PATCHTRACK_REPORT_DIR.
+  4. Start the services with: systemctl start patchtrack.target
 
 Secrets are deliberately not in this archive: no .env, JWT signing secret,
 service token, TLS private key or database password. The database does contain
@@ -301,7 +301,7 @@ run_request() {
   return 1
 }
 
-# A container restart is the only way a row can be left 'running': there is a
+# A service restart is the only way a row can be left 'running': there is a
 # single worker. Mark those attempts failed so a new request is not blocked
 # forever, and discard half-written temporary directories.
 recover_interrupted() {
@@ -319,17 +319,16 @@ recover_interrupted() {
   find "$BACKUP_DIR/.tmp" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
   chmod 0750 "$BACKUP_DIR"
   chgrp 0 "$BACKUP_DIR" 2>/dev/null || true
-  # The uploads volume is created root-owned by the runtime, but reporting runs
-  # as uid 1001 and writes the files. This worker runs as root with CHOWN.
+  # Reporting writes the uploaded archive here; the worker reads and removes it.
+  # Both processes run as the same service account in the native deployment.
   mkdir -p -- "$UPLOAD_DIR"
-  chown 1001:0 "$UPLOAD_DIR" 2>/dev/null || true
-  chmod 0770 "$UPLOAD_DIR"
+  chmod 0770 "$UPLOAD_DIR" 2>/dev/null || true
 }
 
 # ------------------------------------------------------------------ restore
-# A restore replaces the live database and the report volume with an archive's
-# contents. It runs here because this is the only container with pg_restore at
-# the server's major version, and because it can terminate the application's
+# A restore replaces the live database and the report directory with an
+# archive's contents. It runs here because this worker owns pg_restore at the
+# server's major version, and because it can terminate the application's
 # connections without a second service to coordinate with. The application
 # engines use pool_pre_ping, so they reconnect to the restored database.
 DB_BASE="${DB_URL%/*}"
@@ -366,7 +365,7 @@ SQL
 
 manifest_value() {
   # The manifest is generated here with one value per line, so a targeted sed
-  # avoids requiring a JSON parser the PostgreSQL image does not ship.
+  # avoids requiring a JSON parser the host may not have.
   sed -n "s/^  \"$1\": \"\\([^\"]*\\)\",\{0,1\}$/\\1/p" "$2" | head -n 1
 }
 
@@ -596,7 +595,7 @@ run_restore() {
 }
 
 main() {
-  # A container stop is a SIGTERM to this script. Finish the dump or tar that
+  # A service stop is a SIGTERM to this script. Finish the dump or tar that
   # is already running, record it, and exit at the top of the loop. If the
   # runtime's grace period expires first, the run stays 'running' until the
   # next start marks it failed and removes the temporary directory.

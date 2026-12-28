@@ -1,448 +1,171 @@
 # Backup and restore
 
-Two things must be backed up: the PostgreSQL database and the report volume.
-Everything else (containers, images, configuration templates) can be rebuilt
-from this repository plus `.env`.
+Two things must be backed up: the PostgreSQL database and the report
+directory. Everything else (application files, virtualenv, systemd units) can
+be reinstalled from the release archive; configuration and bootstrap secrets
+are small and must be protected separately.
 
-PatchTrack can produce a **portable data archive** containing exactly those two
-things, on a schedule and on demand, from the console. It is the recommended
-starting point after a corruption or before a rebuild. The host-side commands
-later in this document remain available for a database administrator who wants
-full control of the dump and its destination.
+## What lives where
+
+| Path | Contents | Backup |
+|---|---|---|
+| PostgreSQL database `patchtrack` | Users, inventory, assessments, snapshots, findings, report metadata, settings | Yes |
+| `/var/lib/patchtrack/reports` | Archived PDF bytes; metadata and SHA-256 are in the database | Yes |
+| `/var/lib/patchtrack/backups` | Archives produced by the worker | As needed |
+| `/etc/patchtrack` | `.env`, `install.json`, `secrets/`, `ports/` | Yes; it contains credentials |
+| `/var/lib/patchtrack/tls` | Generated or uploaded certificate and key | Yes, or re-issue |
+| `/opt/patchtrack`, `/opt/patchtrack-venv` | Release tree and runtime | No; reinstall |
+
+The report directory and the database must be restored from the **same point
+in time**. A PDF whose row is missing is unreachable; a row without its file
+is reported as "file unavailable".
 
 ## In-app data archive
 
-An administrator opens **Administration → Data backups**. There is a
-**Create backup now** button and a list of archives with their status, size,
-version and SHA-256. Downloading an archive requires `settings:manage` and
-writes a `backup.downloaded` audit event; requesting one writes
-`backup.requested`.
+**Administration → Data backups** queues one portable archive. A scheduled job
+(`reporting.backup`) can also queue one; `patchtrack-backup.service` writes it.
+The worker runs `deploy/backup/backup-worker.sh` with the host's `pg_dump` and
+`pg_restore`.
 
-### Schedule and on-demand requests
+### Archive layout
 
-Each archive is produced by the `reporting.backup` system job. Its initial
-cadence is `PATCHTRACK_BACKUP_INTERVAL` (24 hours by default) and the first
-reporting start after installation or upgrade queues one promptly. Change the
-interval or disable the job at **Reporting → Schedules → System jobs**; the
-stored row wins over the environment default, like every other system job.
-On-demand requests use the same queue, so a scheduled run and a button press
-cannot produce two dumps at once. A second request while one is queued or
-running is refused with `409`, and the screen shows which backup is active.
-
-The reporting service only queues work. A dedicated `backup` container, built
-from the same PostgreSQL image as the database, claims the request, runs
-`pg_dump`, archives the report volume, and writes the file. Using that image is
-deliberate: `pg_dump` must match the server major version, and the image is
-already required and shipped in the air-gap bundle. The application image
-carries no database client binaries. The worker rewrites a heartbeat every ten
-seconds; the screen warns when it has not been seen for a minute, so "queued"
-is distinguishable from "the worker is not running".
-
-### What is in the archive
-
-One `.tar.gz` named `patchtrack-backup-<UTC>-<id>.tar.gz`:
-
-| Entry | Contents |
-|---|---|
-| `manifest.json` | Format version, PatchTrack release, highest migration, creation time, digests, report count, exclusions |
-| `database.dump` | `pg_dump` custom format: every schema, table, sequence, index, constraint and data value |
-| `reports.tar.gz` | The report volume (archived PDFs; half-written `*.tmp` files are excluded) |
-| `SHA256SUMS` | SHA-256 of `database.dump` and `reports.tar.gz` |
-| `RESTORE.txt` | Short restore checklist and the secret-handling caveat |
-
-The database dump excludes **data** (not schema) for `identity.refresh_tokens`,
-`identity.login_attempts`, `shared.backup_runs` and `shared.backup_worker`:
-live sessions and the backup queue should not be revived on another host, and
-the archive should not recursively contain itself. It includes user accounts
-and Argon2 password hashes, so users keep their existing passwords after a
-restore. It includes the SMTP password in its encrypted form, but **not** the
-key that decrypts it.
-
-The archive contains no `.env`, no JWT secret, no service token, no TLS private
-key and no database password. Keep those in the organisation's secret store.
-
-The database snapshot is transactionally consistent at the moment `pg_dump`
-starts. A report generated after that point may exist as a file in the report
-tar without a row in the dump, or be missing from the tar while its row is in
-the dump. This is benign and is the same caveat as the host-side procedure in
-section 3. Excluding `*.tmp` prevents a half-written PDF from being archived.
-
-### Retention and storage
-
-The worker keeps the newest *N* completed archives. The initial value is
-`PATCHTRACK_BACKUP_RETENTION` (7) and the live value is edited on the same
-screen. Lowering the count does not delete anything immediately; the worker
-applies it after the next successful archive, so a backup write and a retention
-sweep never race. The screen shows how many archives are waiting to be removed.
-Failed attempts keep their row and error message but have no file; they are not
-counted against the retention limit.
-
-Size the `backups` volume for roughly *(database size + report volume size) ×
-the retention count*. Archives are compressed, so this is an upper bound in
-most installations. The in-app archive is not a substitute for off-host copies:
-download important archives, or copy the `backups` volume to the organisation's
-backup system. A corruption of the host still takes the archives with it.
-
-### Verify a downloaded archive
-
-```bash
-mkdir -p /root/patchtrack-restore
-cd /root/patchtrack-restore
-tar -xzf /path/to/patchtrack-backup-20261029T163832Z-a121e430.tar.gz
-sha256sum -c SHA256SUMS
+```
+patchtrack-backup-<UTC>-<id>.tar.gz
+├── manifest.json       format, app/schema version, sizes, digests, counts
+├── database.dump       pg_dump custom format (excluded tables listed below)
+├── reports.tar.gz      report directory, excluding half-written *.tmp files
+├── SHA256SUMS          digests of the two data files
+└── RESTORE.txt         short restore instructions and the secret caveat
 ```
 
-Both lines must read `OK`. The outer archive's SHA-256 is shown on the Data
-backups screen; compare it with the downloaded file if it crossed an untrusted
-link. Read `manifest.json` and confirm `app_version` and `schema_version`
-against the target installation — the "same version" rule means both.
+Excluded from the database dump: `identity.refresh_tokens`,
+`identity.login_attempts`, `shared.backup_runs`, `shared.backup_worker`.
+Secrets, `.env`, TLS keys and the database password are **not** in the archive.
+The SMTP password is encrypted with the installation's
+`PATCHTRACK_SECRETS_KEY`; it cannot be decrypted on a different installation,
+so re-enter it after restoring.
+
+### Worker and retention
+
+```bash
+systemctl status patchtrack-backup
+journalctl -u patchtrack-backup -f
+```
+
+`PATCHTRACK_BACKUP_POLL_SECONDS` (default 10) controls polling.
+`PATCHTRACK_BACKUP_RETENTION` is the initial archive count; the live value is
+on the Data backups screen (1–90). The worker applies it after each successful
+archive. Size `/var/lib/patchtrack/backups` for *(database + reports) ×
+retention*.
+
+Download important archives or copy the backups directory to the
+organisation's backup system; the local retention count is not an off-host
+backup.
 
 ### Restore from the console
 
-An administrator can also restore a **completed** archive without leaving the
-console: **Administration → Data backups → Restore** on the archive row, then
-type `RESTORE` in the dialog. The request writes a `restore.requested` audit
-event and queues a row in `shared.restore_runs`; the same backup worker performs
-it with `pg_restore`. Only one restore may be queued or running at a time, and
-backups are blocked while it runs.
+A completed archive can be selected on **Administration → Data backups →
+Restore**, or a downloaded archive can be uploaded there. The worker:
 
-The worker:
+1. verifies the archive's SHA-256 and every digest in `SHA256SUMS`;
+2. checks the application and schema versions against the running
+   installation (same release, not newer schema);
+3. extracts the report files and database into a temporary area;
+4. snapshots the current report directory to
+   `pre-restore-reports-<UTC>.tar.gz` in the backups directory;
+5. creates a new database, `pg_restore`s into it, renames it over the live
+   database and replaces the report directory;
+6. records the result in `shared.restore_runs`.
 
-1. Refuses an archive whose outer SHA-256 does not match the database row, whose
-   internal `SHA256SUMS` does not verify, or whose `manifest.json` release or
-   schema is newer than this installation. Nothing is changed on a refusal.
-2. Restores into a scratch database named `patchtrack_restore_<id>`, then swaps
-   names: the live database becomes `patchtrack_pre_restore_<UTC>`, the scratch
-   database becomes `patchtrack`. The old database is **not** dropped.
-3. Snapshots the current report volume to `pre-restore-reports-<UTC>.tar.gz`
-   inside the backups volume, then replaces the volume's contents with
-   `reports.tar.gz` from the archive.
-4. Copies the live `shared.backup_runs` and `shared.backup_worker` history into
-   the restored database, so the previous archives remain listed, and records
-   the result in `shared.restore_runs`.
+The previous database is kept as `patchtrack_pre_restore_<UTC>`; drop it after
+verification. Uploaded files are removed after the attempt.
 
-A downloaded archive can also be restored without shell access: choose
-**Restore from a downloaded archive** on the same screen, pick the `.tar.gz`
-saved by Download, and type `RESTORE`. The console streams the upload to the
-`restore-uploads` volume (separate from the backups volume, so retention never
-treats it as an archive PatchTrack produced), checks its manifest against this
-release and schema before queueing, and the worker verifies the digest it
-recorded while receiving the file. The uploaded copy is removed after the
-attempt; the restore history keeps the operator's filename. An upload is
-limited by `PATCHTRACK_RESTORE_UPLOAD_MAX_BYTES` (4 GiB by default); other
-requests keep the ordinary `PATCHTRACK_MAX_REQUEST_BYTES` limit.
+## Manual database backup
 
-Services use `pool_pre_ping`, so they reconnect to the renamed database within
-seconds. Expect a brief window of failed writes while the swap happens; sign in
-again if the session was invalidated by the restored user table.
-
-After a console restore, check that the dashboard, a report download and the
-audit trail look right. When satisfied, delete the retained database (it keeps
-the pre-restore estate and its disk footprint):
+As `patchtrack` (or root), using the URL from the secret file:
 
 ```bash
-docker compose exec -T postgres psql -U patchtrack -d postgres -c \
-  "DROP DATABASE \"patchtrack_pre_restore_<stamp>\""
+URL=$(sudo cat /etc/patchtrack/secrets/database_url | sed 's/+psycopg//')
+sudo -u patchtrack pg_dump "$URL" --format=custom --no-owner --no-privileges \
+  --exclude-table-data=identity.refresh_tokens \
+  --exclude-table-data=identity.login_attempts \
+  --exclude-table-data=shared.backup_runs \
+  --exclude-table-data=shared.backup_worker \
+  --file /var/lib/patchtrack/backups/manual-$(date -u +%Y%m%dT%H%M%SZ).dump
 ```
 
-The pre-restore report snapshot can be removed from the backups volume once the
-reports check out. The console restore is a same-host convenience: for a new
-host, or if the console is unavailable, use the host-side steps below.
+For a consistent pair, also archive the report directory:
 
-### Restore an in-app archive (host-side)
+```bash
+sudo tar -czf /var/lib/patchtrack/backups/reports-$(date -u +%Y%m%dT%H%M%SZ).tar.gz \
+  --exclude='*.tmp' -C /var/lib/patchtrack/reports .
+```
 
-The archive carries a full schema, so it can rebuild a same-release database.
-Restore into a **new** database first, verify it, and only then swap it in.
-These commands assume the Compose project directory is `/opt/patchtrack` and the
-database role/database are `patchtrack`; substitute the values from `.env` if
-they differ. Add
-`-f docker-compose.secrets.yml` to every `docker compose` command when the
-deployment uses file-backed secrets, as the installer does.
+## Manual full restore
 
-1. **Extract and verify** as above, then stop every writer:
+Stop the writers first. PostgreSQL remains up.
 
-   ```bash
-   cd /opt/patchtrack
-   docker compose stop gateway identity inventory compliance reporting backup
-   ```
+```bash
+URL=$(sudo cat /etc/patchtrack/secrets/database_url | sed 's/+psycopg//')
+ADMIN="$(printf '%s' "$URL" | sed 's#/patchtrack?.*#/postgres#')"
 
-2. **Restore into a new database.** Do not use `--clean` here: the target is a
-   fresh database, and the dump creates every schema and object.
+sudo systemctl stop patchtrack.service patchtrack.target \
+  'patchtrack@*' patchtrack-backup
 
-   ```bash
-   docker compose exec -T postgres psql -U patchtrack -d postgres -c \
-     "CREATE DATABASE patchtrack_restore OWNER patchtrack"
+# Keep the current database rather than overwriting it.
+sudo -u patchtrack psql "$ADMIN" -c \
+  "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+    WHERE datname = 'patchtrack' AND pid <> pg_backend_pid()"
+sudo -u patchtrack psql "$ADMIN" -c \
+  'ALTER DATABASE patchtrack RENAME TO patchtrack_before_restore'
+sudo -u patchtrack psql "$ADMIN" -c \
+  'CREATE DATABASE patchtrack OWNER patchtrack'
 
-   docker compose exec -T postgres pg_restore -U patchtrack \
-     -d patchtrack_restore --no-owner --no-privileges \
-     < /root/patchtrack-restore/database.dump
-   ```
+sudo -u patchtrack pg_restore --dbname "$URL" --no-owner --no-privileges \
+  --single-transaction /path/to/database.dump
 
-3. **Verify before switching over.** The counts must match the estate at the
-   backup time, and the migration must equal the manifest's `schema_version`:
+# Replace the report directory (it is owned by patchtrack).
+sudo find /var/lib/patchtrack/reports -mindepth 1 -delete
+sudo tar -xzf /path/to/reports.tar.gz -C /var/lib/patchtrack/reports
 
-   ```bash
-   docker compose exec -T postgres psql -U patchtrack -d patchtrack_restore -c \
-     "SELECT count(*) AS assets FROM inventory.assets;
-      SELECT count(*) AS snapshots FROM compliance.snapshots;
-      SELECT max(occurred_at) AS last_audit FROM shared.audit_events;
-      SELECT max(version) AS schema_version FROM shared.schema_migrations;"
-   ```
+sudo systemctl start patchtrack.target
+curl -fsSk https://127.0.0.1:8005/readyz
+```
 
-4. **Swap the databases**, keeping the old one until the new instance is
-   checked:
+Drop `patchtrack_before_restore` only after the restored installation has been
+verified.
 
-   ```bash
-   docker compose exec -T postgres psql -U patchtrack -d postgres <<'SQL'
-   ALTER DATABASE patchtrack RENAME TO patchtrack_pre_restore;
-   ALTER DATABASE patchtrack_restore RENAME TO patchtrack;
-   SQL
-   ```
+## Restore the database with a different PostgreSQL cluster
 
-5. **Restore the report volume.** Extract as root so the archived ownership and
-   modes (`1001:0`, PDFs `0640`) are preserved. Find the volume name if the
-   Compose project directory is not `patchtrack`:
+If the backup and the new host use the same PostgreSQL major version, the
+dump restores directly. If not, use the `pg_dump`/`pg_restore` pair for the
+newer major version (or a plain-format dump) rather than copying the cluster
+files.
 
-   ```bash
-   docker volume ls --format '{{.Name}}' | grep '_reports$'
-   # example name: patchtrack_reports
-   docker run --rm \
-     -v patchtrack_reports:/data \
-     -v /root/patchtrack-restore:/restore:ro \
-     docker.io/library/postgres:17 \
-     tar -xzf /restore/reports.tar.gz -C /data
-   ```
+## Off-host backup
 
-   On a Podman host use `podman run` and `podman volume ls`.
+The local archive is for disaster recovery of this installation. Copy it,
+together with the report archive and a protected copy of
+`/etc/patchtrack/secrets` and `/var/lib/patchtrack/tls`, to the
+organisation's backup system. The secrets are required to read the SMTP
+password and TLS key after a rebuild; the database dump alone does not contain
+them.
 
-6. **Start the stack and verify.** Migrations find the restored
-   `shared.schema_migrations` already up to date.
-
-   ```bash
-   docker compose up -d
-   curl -fsS https://patchtrack.example.com:8005/readyz
-   ```
-
-   Sign in with an account that existed at backup time, open the dashboard, and
-   download a completed report. Its digest in the report table must still match
-   the file — the reporting service already enforces that on download.
-
-7. **Re-enter the SMTP password** at **Settings → Email delivery**. The stored
-   value is encrypted with the old installation's `PATCHTRACK_SECRETS_KEY` (or
-   JWT secret), which is intentionally not in the archive. Everything else
-   works without it; report generation does not depend on email delivery.
-
-8. Once satisfied, drop the old database and the extracted files:
-
-   ```bash
-   docker compose exec -T postgres psql -U patchtrack -d postgres -c \
-     "DROP DATABASE patchtrack_pre_restore"
-   ```
-
-### Migrating to a new host
-
-1. Install the **same PatchTrack release** on the new host and let it become
-   ready. The temporary bootstrap administrator is only needed to sign in.
-2. Copy the downloaded archive to the new host and follow the restore steps
-   above.
-3. The archive replaces the new host's users, integrations, policy, assets,
-   snapshots and audit trail with the backed-up ones. The new host's `.env`,
-   JWT secret, service token, TLS certificate and database password remain its
-   own — do not copy the old host's secrets unless the organisation explicitly
-   wants the old signing keys as well.
-4. Re-enter the SMTP password as above, and re-check **Settings → General** for
-   the display timezone, which is part of the database and therefore restored.
-
-### Troubleshooting
+## Troubleshooting
 
 | Symptom | Check |
 |---|---|
-| Backup stays `queued` | `docker compose ps backup`; `docker compose logs backup`. The screen's worker tile turns "Not running" when no heartbeat arrives for 60 seconds. |
-| `failed` with a database error | The worker uses `PATCHTRACK_DATABASE_URL` (or its `_FILE`); confirm the database is healthy and the role can read every schema. The error is stored on the row. |
-| `failed` with a tar error | Confirm the `reports` volume is mounted into the backup container and readable. Files being written concurrently are excluded via `*.tmp`. |
-| Download says "file unavailable" | The row is complete but its file was removed outside PatchTrack. Restore the backups volume from an off-host copy; do not edit the digest. |
-| Disk pressure | Lower the retention count, then wait for the next successful backup, or copy archives off-host and delete them deliberately. |
-| Worker exits immediately after a `POSTGRES_IMAGE` change | The worker runs `psql`, `pg_dump`, `sha256sum` and `tar` from that image's `PATH`. The default `postgres:17` image has them; a vendor image must too. Use the default, or a mirror of it, for the `backup` service. |
+| Backup stays `queued` | `systemctl status patchtrack-backup`; `journalctl -u patchtrack-backup`. The screen's worker tile turns "Not running" when no heartbeat arrives for 60 seconds. |
+| `failed` with a tar error | Confirm `/var/lib/patchtrack/reports` exists, is readable by `patchtrack`, and that `*.tmp` files are being excluded. |
+| Download says "file unavailable" | The row is complete but its file was removed outside PatchTrack. Restore the backups directory from an off-host copy; do not edit the digest. |
+| Restore refuses the archive | The archive's application version differs, or its schema is newer. Install the matching release first. |
+| Restore leaves the worker `running` | The service was interrupted. On the next start the worker marks the interrupted run failed; request the restore again. |
 
-## 1. What to back up
+## Periodicity
 
-| Item | Contents | Frequency |
-|------|----------|-----------|
-| `patchtrack` database | Assets, assessments, findings, snapshots, users, audit trail, report metadata, policy versions | Daily |
-| `reports` volume | Archived PDF bytes (the metadata and digests are in the database) | Daily, or after each report run |
-| `/etc/patchtrack/.env` | Secrets, database URL | On change, to the secret store |
-| Credential files | `/etc/patchtrack/secrets/*` | On change, to the secret store |
-
-The **audit trail is the record of who did what** and is append-only; treat the
-database backup as a legal record and apply the organisation's retention
-policy to it.
-
-## 2. Database backup
-
-Use `pg_dump` in custom format against the running container:
-
-```bash
-#!/usr/bin/env bash
-# /usr/local/sbin/patchtrack-backup.sh
-set -euo pipefail
-
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-DEST="/var/backups/patchtrack"
-mkdir -p "$DEST"
-
-cd /opt/patchtrack
-docker compose exec -T postgres \
-  pg_dump -U patchtrack -d patchtrack -Fc --no-owner --no-privileges \
-  > "$DEST/patchtrack-db-$STAMP.dump"
-
-docker run --rm \
-  -v patchtrack_reports:/data:ro \
-  -v "$DEST":/backup \
-  registry.access.redhat.com/ubi9/ubi-minimal:latest \
-  tar -czf "/backup/patchtrack-reports-$STAMP.tar.gz" -C /data .
-
-sha256sum "$DEST/patchtrack-db-$STAMP.dump" \
-          "$DEST/patchtrack-reports-$STAMP.tar.gz" \
-  >> "$DEST/SHA256SUMS"
-
-# 35 days of local backups; ship copies off-host as well.
-find "$DEST" -name 'patchtrack-*' -mtime +35 -delete
-```
-
-Verify a backup by restoring it somewhere harmless (section 4) — at least
-monthly, and always after a schema change.
-
-## 3. Consistency
-
-`pg_dump` gives a transactionally consistent snapshot of the database at the
-moment it starts. Reports written after that point will exist as files without
-metadata rows, or vice versa, if you back up while a report is generating.
-
-The consequence is benign: a report row without its file is reported as
-`completed` but the download returns 404; a file without a row is orphaned and
-harmless. To avoid even that, run the report backup a minute after the report
-scheduler tick, or briefly stop the reporting service during the backup:
-
-```bash
-docker compose stop reporting
-# ... backup ...
-docker compose start reporting
-```
-
-Where a report file and its row disagree after a restore, re-download the file
-from the previous day's backup or regenerate from the snapshot.
-
-## 4. Restore
-
-### 4.1 Restore the database
-
-Restore into a **new** database first and verify, rather than overwriting
-production in place.
-
-```bash
-cd /opt/patchtrack
-stamp=20261026T010000Z
-
-# Stop writers so nothing changes during the restore.
-docker compose stop gateway identity inventory compliance reporting
-
-# Create an empty database owned by the application role.
-docker compose exec -T postgres psql -U patchtrack -d postgres -c \
-  "CREATE DATABASE patchtrack_restore OWNER patchtrack"
-
-docker compose exec -T postgres pg_restore -U patchtrack -d patchtrack_restore \
-  --no-owner --no-privileges --clean --if-exists \
-  < /var/backups/patchtrack/patchtrack-db-$stamp.dump
-
-# Verify before switching over.
-docker compose exec -T postgres psql -U patchtrack -d patchtrack_restore -c \
-  "SELECT count(*) AS assets FROM inventory.assets;
-   SELECT count(*) AS snapshots FROM compliance.snapshots;
-   SELECT max(occurred_at) AS last_audit FROM shared.audit_events;"
-```
-
-The expected counts should match the estate at the backup time. Then swap:
-
-```bash
-docker compose exec -T postgres psql -U patchtrack -d postgres <<'SQL'
-ALTER DATABASE patchtrack RENAME TO patchtrack_old;
-ALTER DATABASE patchtrack_restore RENAME TO patchtrack;
-SQL
-
-docker compose up -d
-```
-
-Keep `patchtrack_old` until the restored instance has been checked. Drop it
-when satisfied.
-
-The migrations table travels with the dump, so the restored database is already
-at the backed-up schema version. Do **not** run migrations against a restored
-database until you know which version it is:
-
-```bash
-docker compose exec -T postgres psql -U patchtrack -d patchtrack -c \
-  "SELECT version, applied_at FROM shared.schema_migrations ORDER BY version;"
-```
-
-### 4.2 Restore the report volume
-
-```bash
-docker run --rm \
-  -v patchtrack_reports:/data \
-  -v /var/backups/patchtrack:/backup:ro \
-  registry.access.redhat.com/ubi9/ubi-minimal:latest \
-  tar -xzf /backup/patchtrack-reports-20261026T010000Z.tar.gz -C /data
-```
-
-Then re-verify integrity against the database — this is the point of storing the
-digest:
-
-```bash
-docker compose exec -T reporting python - <<'PY'
-import hashlib, pathlib
-from patchtrack_common.db import fetch_all
-bad = 0
-for row in fetch_all("SELECT id, file_path, sha256 FROM reporting.reports "
-                     "WHERE status = 'completed'"):
-    p = pathlib.Path(row["file_path"])
-    if not p.exists():
-        print("missing", row["id"]); bad += 1; continue
-    digest = hashlib.sha256(p.read_bytes()).hexdigest()
-    if digest != row["sha256"]:
-        print("digest mismatch", row["id"], digest, row["sha256"]); bad += 1
-print("checked, problems:", bad)
-PY
-```
-
-Any mismatch means the archive was altered or the restore was partial. Do not
-overwrite the stored digest to make the check pass — investigate.
-
-Note the report directory inside the container is the mounted volume at
-`/var/lib/patchtrack/reports`; `file_path` rows store that container path, so
-run the check inside the reporting container as above.
-
-### 4.3 Restore secrets
-
-Restore `/etc/patchtrack/.env` and credential files from the secret store with
-mode 0600 and owner `patchtrack`. If the JWT secret was rotated since the
-backup, do not restore the old one — issue new sessions.
-
-## 5. Restore testing schedule
-
-| Test | Frequency | Pass condition |
-|------|-----------|----------------|
-| Backup completes and digests verify | Every night (automated) | Exit 0, `sha256sum -c` OK |
-| Restore into a scratch database | Monthly | Asset, snapshot and audit counts match; migrations table matches |
-| Full restore to a scratch host | Quarterly | Sign-in works, dashboard renders, a report downloads and its digest matches |
-| Restore the report volume | Quarterly | Every completed report's file digest matches the stored value |
-
-## 6. Recovery objectives (guidance, not a guarantee)
-
-| Objective | Suggested target |
-|-----------|------------------|
-| RPO (data loss) | 24 hours; 1 hour if you stream WAL archiving |
-| RTO (time to service) | 2 hours for a database restore on the same host |
-
-The estate can re-collect from the source systems, so a lost day of
-assessments is recoverable. Snapshots and the audit trail are not — they are
-the historical record.
+| Data | Recommended |
+|---|---|
+| Database + reports | Daily at minimum; before every upgrade or OS change |
+| `/etc/patchtrack` and TLS | After any configuration change |
+| Off-host copy | Daily, retained per the organisation's policy |
+| Restore test | Quarterly, into a scratch host or database |

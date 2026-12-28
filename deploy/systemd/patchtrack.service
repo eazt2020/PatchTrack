@@ -1,31 +1,34 @@
-# PatchTrack application as one systemd service (Compose deployment).
+# PatchTrack application (native installation).
 #
-# install.sh writes a host-specific copy of this unit to
-# /etc/systemd/system/patchtrack.service and enables it. This file is the
-# reference for a manual Docker deployment with the default paths:
+# This is the compatibility entry point for the native deployment: the five
+# services, the backup worker and the migration oneshot are separate units, and
+# this oneshot starts and stops the target that groups them.
+#
+#   sudo systemctl start patchtrack
+#   sudo systemctl stop patchtrack
+#
+# The installer writes a host-specific copy of this unit, the target and the
+# instance units. This file is the reference for the default paths:
 #
 #   sudo install -m 0644 deploy/systemd/patchtrack.service \
-#     /etc/systemd/system/patchtrack.service
+#     deploy/systemd/patchtrack.target /etc/systemd/system/
+#   sudo install -m 0644 deploy/systemd/patchtrack@.service \
+#     deploy/systemd/patchtrack-migrate.service \
+#     deploy/systemd/patchtrack-backup.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now patchtrack
-#
-# For Podman, replace the compose command with /usr/bin/podman-compose and
-# remove Requires=docker.service and docker.service from After=.
 [Unit]
 Description=PatchTrack application
 Documentation=file:/opt/patchtrack/docs/start-stop.md
-Wants=network-online.target
-After=network-online.target docker.service
-Requires=docker.service
-ConditionPathExists=/opt/patchtrack/docker-compose.yml
+Wants=network-online.target patchtrack.target
+After=network-online.target
+ConditionPathIsDirectory=/opt/patchtrack/services
 
 [Service]
-Type=simple
-WorkingDirectory=/opt/patchtrack
-ExecStart=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.secrets.yml up --remove-orphans
-ExecStop=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.secrets.yml stop
-Restart=on-failure
-RestartSec=10
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemctl start patchtrack.target
+ExecStop=/usr/bin/systemctl stop patchtrack.target
 TimeoutStartSec=300
 TimeoutStopSec=180
 

@@ -7,9 +7,9 @@
 #
 # The gateway is the only published port, and its /api routes need a browser
 # session cookie — the wrong credential for an unattended job. Jobs therefore
-# call the owning service directly, presenting the shared service token, exactly
-# as the gateway would on a user's behalf. Nothing here needs a user password;
-# the token is per-deployment.
+# call the owning service directly on loopback, presenting the shared service
+# token, exactly as the gateway would on a user's behalf. Nothing here needs a
+# user password; the token is per-deployment.
 #
 #   scripts/patchtrack-job.sh sync assetexplorer
 #   scripts/patchtrack-job.sh sync satellite
@@ -18,20 +18,12 @@
 #   scripts/patchtrack-job.sh purge
 #   scripts/patchtrack-job.sh audit-purge
 #
-# Two deployments are supported, selected per request:
-#
-#   container  the service is running under a compose project (docker compose,
-#              or podman-compose — the usual runtime on RHEL/Rocky) and the
-#              request is made inside its container, over its loopback;
-#   native     the service binds 127.0.0.1:$PORT under systemd, and the
-#              request is made from here.
-#
-# The choice is made for each call: if the runtime reports a running container
-# for the service, the request goes through it; otherwise the script talks to
-# the local port. PATCHTRACK_MODE=container|native overrides the detection,
-# which is useful where a stale container is present, and
-# PATCHTRACK_CONTAINER_CLI=docker|podman pins the runtime when both are
-# installed.
+# This release ships the native deployment only: each service binds
+# 127.0.0.1:$PORT under systemd, and the request is made from here. The token
+# is read from PATCHTRACK_SERVICE_TOKEN, or from the file named by
+# PATCHTRACK_SERVICE_TOKEN_FILE, or from the default secret file the installer
+# writes. Run the script as root or as the patchtrack service account so that
+# file is readable.
 #
 # `tick` runs every reporting schedule that is due; the reporting service also
 # does this on its own interval. `purge` applies report retention. `audit-purge`
@@ -43,8 +35,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ACTION="${1:-}"
 PYTHON="${PATCHTRACK_PYTHON:-/opt/patchtrack-venv/bin/python}"
-MODE="${PATCHTRACK_MODE:-auto}"
-CONTAINER_CLI="${PATCHTRACK_CONTAINER_CLI:-auto}"
 
 port_for() {
   local service="$1" port=""
@@ -60,81 +50,24 @@ port_for() {
   printf '%s' "$port"
 }
 
-# Which container runtime to use. Docker is preferred when it is genuinely
-# available; otherwise Podman, which is what ships on RHEL and Rocky. Both are
-# supported because the shipped deployment guide uses podman-compose on those
-# hosts, and a runner that only understood docker would silently fall back to
-# the native transport and then fail to reach a published port that does not
-# exist.
-runtime() {
-  case "$CONTAINER_CLI" in
-    docker) printf 'docker'; return 0 ;;
-    podman) printf 'podman'; return 0 ;;
-    none) printf 'none'; return 0 ;;
-  esac
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    printf 'docker'
-  elif command -v podman >/dev/null 2>&1 \
-    || command -v podman-compose >/dev/null 2>&1; then
-    printf 'podman'
-  else
-    printf 'none'
+service_token() {
+  if [[ -n "${PATCHTRACK_SERVICE_TOKEN:-}" ]]; then
+    printf '%s' "$PATCHTRACK_SERVICE_TOKEN"
+    return 0
   fi
+  local path="${PATCHTRACK_SERVICE_TOKEN_FILE:-/etc/patchtrack/secrets/service_token}"
+  if [[ ! -r "$path" ]]; then
+    echo "cannot read the service token at $path; run as root or patchtrack" >&2
+    return 1
+  fi
+  # The secret file is one line; strip only the trailing newline.
+  local value
+  value="$(<"$path")"
+  printf '%s' "$value"
 }
 
-# The compose labels are the same for both runtimes, so service lookup is a
-# label filter in both cases; docker compose also has a per-service `ps`.
-container_running() {
-  local service="$1"
-  case "$(runtime)" in
-    docker)
-      command -v docker >/dev/null 2>&1 || return 1
-      [[ -n "$(docker compose --project-directory "$ROOT" ps --quiet "$service" 2>/dev/null)" ]]
-      ;;
-    podman)
-      command -v podman >/dev/null 2>&1 || return 1
-      [[ -n "$(podman ps --filter "label=com.docker.compose.service=$service" \
-        --format '{{.Names}}' 2>/dev/null)" ]]
-      ;;
-    *) return 1 ;;
-  esac
-}
-
-container_exec() {
-  local service="$1"
-  shift
-  case "$(runtime)" in
-    docker)
-      docker compose --project-directory "$ROOT" exec -T "$service" "$@"
-      ;;
-    podman)
-      if command -v podman-compose >/dev/null 2>&1; then
-        podman-compose -f "$ROOT/docker-compose.yml" exec -T "$service" "$@"
-      else
-        local name
-        name="$(podman ps --filter "label=com.docker.compose.service=$service" \
-          --format '{{.Names}}' | head -n1)"
-        [[ -n "$name" ]] || { echo "no running container for $service" >&2; return 1; }
-        podman exec -i "$name" "$@"
-      fi
-      ;;
-    *) return 1 ;;
-  esac
-}
-
-in_container() {
-  local service="$1"
-  case "$MODE" in
-    native) return 1 ;;
-    container) return 0 ;;
-  esac
-  container_running "$service"
-}
-
-# The request program, shared by both transports. The base URL is an argument:
-# the container path passes "" so the service's own PORT is used, and the
-# native path passes the host address it resolved. The token always comes from
-# the environment of whichever process runs this.
+# The request program. The base URL is an argument so the same program can be
+# used for any service port. The token comes from this process's environment.
 request_program() {
   cat <<'PY'
 import json, os, sys, urllib.error, urllib.request
@@ -177,16 +110,10 @@ PY
 # post <service> <path> [json-body]
 post() {
   local service="$1" path="$2" body="${3:-}"
-  if in_container "$service"; then
-    # The container's own environment already carries the token and PORT, so
-    # nothing has to be readable by the calling account on the host.
-    request_program | container_exec "$service" python - "$path" "$body" ""
-  else
-    # Native: the token comes from the caller's environment (the systemd
-    # EnvironmentFile), and -I keeps the working directory off the import path.
-    request_program | "$PYTHON" -I - "$path" "$body" \
-      "http://127.0.0.1:$(port_for "$service")"
-  fi
+  PATCHTRACK_SERVICE_TOKEN="$(service_token)"
+  export PATCHTRACK_SERVICE_TOKEN
+  request_program | "$PYTHON" -I - "$path" "$body" \
+    "http://127.0.0.1:$(port_for "$service")"
 }
 
 case "$ACTION" in

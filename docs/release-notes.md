@@ -1,5 +1,27 @@
 # Release notes
 
+## Unreleased — native deployment
+
+- **The container deployment was removed.** PatchTrack now ships only the
+  native RHEL/Rocky 9 installation: five systemd services around a local
+  PostgreSQL cluster, a `patchtrack-backup.service` worker and a
+  `patchtrack.target` grouping them. There is no Dockerfile, Compose file,
+  image or container runtime.
+- `install.sh`, `uninstall.sh` and `upgrade.sh` were rewritten for the native
+  layout. They manage the local database, the virtualenv, file-backed secrets
+  and the systemd units, and preserve data unless `--purge-data` is given.
+- Requirements moved from `deploy/container/` to `deploy/requirements/`.
+  Offline installation uses a wheelhouse and, for fully air-gapped hosts, a
+  local RPM directory; image bundles are gone.
+- `scripts/build-offline-bundle.sh` builds one bundle containing the release
+  archive, every pinned Python wheel and the required RPMs. `install.sh
+  --offline --wheelhouse ...` covers Satellite-only hosts; adding
+  `--rpm-dir ...` disables every dnf repository for a fully air-gapped host.
+- Existing container installations cannot be upgraded in place by this
+  release's `upgrade.sh`; export the data and install natively. The release
+  notes below describe the historical container deployment and are retained
+  for audit.
+
 ## 3.0.7 — 2026-11-01
 
 Executive dashboard insights and lower request latency. Migrations

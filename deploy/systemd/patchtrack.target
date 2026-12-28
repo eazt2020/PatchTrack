@@ -1,0 +1,24 @@
+# PatchTrack native application target.
+#
+# Groups the five service instances, the backup worker and the migration
+# oneshot so one command starts or stops the whole application:
+#
+#   sudo systemctl start patchtrack.target
+#   sudo systemctl stop patchtrack.target
+#
+# Every instance requires the migration oneshot, so starting the target applies
+# pending migrations before a service can serve a request.
+[Unit]
+Description=PatchTrack application services
+Documentation=file:/opt/patchtrack/docs/start-stop.md
+Wants=network-online.target
+After=network-online.target postgresql.service patchtrack-migrate.service
+Wants=patchtrack@identity.service \
+      patchtrack@inventory.service \
+      patchtrack@compliance.service \
+      patchtrack@reporting.service \
+      patchtrack@gateway.service \
+      patchtrack-backup.service
+
+[Install]
+WantedBy=multi-user.target

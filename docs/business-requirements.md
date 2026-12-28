@@ -133,8 +133,8 @@ surfaced as degraded, never as "zero findings".
 ### BR-14 Portability
 
 The application installs and runs on Red Hat Enterprise Linux 9.8 and Rocky
-Linux 9.8 without modification, with SELinux enforcing, using container
-images and packages available for both.
+Linux 9.8 without modification, with SELinux enforcing, using distribution
+packages and systemd units.
 
 ## 5. Constraints (non-negotiable)
 

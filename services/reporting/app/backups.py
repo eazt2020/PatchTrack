@@ -1,10 +1,9 @@
 """Data-archive queue, retention setting and worker status.
 
 The reporting service never runs pg_dump itself. It writes a row to
-``shared.backup_runs``; the backup worker container owns the dump, the report
-tar and the retention sweep. That keeps the application image free of database
-client binaries and guarantees the dump comes from the same PostgreSQL major
-version as the server.
+``shared.backup_runs``; the backup worker service owns the dump, the report
+tar and the retention sweep. The host's pg_dump comes from the same
+PostgreSQL package stream as the server, so the major versions match.
 """
 
 from __future__ import annotations
@@ -169,9 +168,9 @@ def backup_settings_view() -> dict[str, Any]:
     retention, row = backup_retention()
     stats = backup_stats()
     worker = worker_status()
-    # A manually assembled Compose deployment may not carry
-    # PATCHTRACK_VERSION in .env. The worker receives it from Compose, so its
-    # heartbeat is the next-best source; "unknown" is honest if neither has it.
+    # A manually assembled deployment may not carry PATCHTRACK_VERSION in
+    # .env. The worker receives it from its systemd unit, so its heartbeat is
+    # the next-best source; "unknown" is honest if neither has it.
     return {
         "retention": retention,
         "min_retention": BACKUP_RETENTION_MIN,

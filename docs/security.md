@@ -8,8 +8,8 @@
    on every request. The UI hides what a role cannot use; it is not a security
    boundary.
 3. **Least privilege by construction.** One database role per function, a
-   read-only role for the dashboard, non-root containers with a read-only root
-   filesystem.
+   read-only role for the dashboard, non-root systemd services with a
+   read-only filesystem apart from the data directory.
 4. **Verify, do not disable.** TLS verification is on by default and turning it
    off is an explicit, audited act.
 5. **Record, do not retain secrets.** Audit context is scrubbed; integration
@@ -110,11 +110,11 @@ See [roles.md](roles.md) for the human-facing description.
   reads the raw header: services take the address from `request.client`,
   which uvicorn rewrites only for trusted peers, and a value that is not a
   valid address is recorded as NULL rather than failing the request.
-- Database connections to the bundled PostgreSQL use `sslmode=prefer` over the
-  private Compose bridge; the database publishes no host port and the official
-  image does not enable server TLS by default. An external PostgreSQL service
-  must use `sslmode=require` or better, with `verify-full` as the documented
-  production setting. `disable` is never a supported value.
+- Database connections to the local PostgreSQL cluster use `sslmode=prefer`;
+  the cluster listens on `127.0.0.1` and the URL is a file-backed secret. An
+  external PostgreSQL service must use `sslmode=require` or better, with
+  `verify-full` as the documented production setting. `disable` is never a
+  supported value.
 
 ### Integration TLS
 
@@ -132,7 +132,7 @@ the host — not to disable verification. See
 
 | Secret | Where it lives |
 |--------|----------------|
-| Database password | `.env` / compose secret, mode 0600, loaded via `POSTGRES_PASSWORD`, or a `PATCHTRACK_DATABASE_URL_FILE` secret |
+| Database password | File-backed `PATCHTRACK_DATABASE_URL_FILE` under `/etc/patchtrack/secrets`, mode 0600 |
 | `PATCHTRACK_JWT_SECRET` | 32+ bytes hex, generated at install; environment or `PATCHTRACK_JWT_SECRET_FILE` |
 | `PATCHTRACK_SERVICE_TOKEN` | 32+ bytes hex, generated at install; environment or `PATCHTRACK_SERVICE_TOKEN_FILE` |
 | Integration credentials | Referenced by `secret_ref` (`env:NAME` or `file:/path`), resolved at collection time |
@@ -153,9 +153,8 @@ can leave the Settings relay unsaved and continue to supply
 ### Secret files
 
 Storing a credential in `.env` also places it in every service's environment,
-where it is visible to `docker inspect` and `/proc/<pid>/environ`. The
-following variables have a `_FILE` sibling that reads the value from a mounted
-file instead:
+where it is visible in `/proc/<pid>/environ`. The following variables have a
+`_FILE` sibling that reads the value from a protected file instead:
 
 `PATCHTRACK_DATABASE_URL_FILE`, `PATCHTRACK_JWT_SECRET_FILE`,
 `PATCHTRACK_SECRETS_KEY_FILE`, `PATCHTRACK_SERVICE_TOKEN_FILE` and
@@ -168,28 +167,13 @@ permissions are logged (never their content). The setting is still decrypted
 into process memory, so this reduces the number of places a credential is
 written, not the authority of root on a running host.
 
-**Containers.** `docker-compose.secrets.yml` is an opt-in override:
+**Native systemd.** The installer writes the four files under
+`/etc/patchtrack/secrets/` with mode 0600, owned by the service account, and
+`.env` names them through `*_FILE` variables. The files are readable by the
+five services and the backup worker, and by root, but not by other accounts.
 
-```bash
-sudo install -d -m 0750 -o root -g root /etc/patchtrack/secrets
-# create database_url, jwt_secret, service_token and postgres_password,
-# mode 0640 root:root, then:
-docker compose -f docker-compose.yml -f docker-compose.secrets.yml up -d
-```
-
-Compose bind-mounts a file secret with the host file's ownership and mode, so
-the files must be readable by GID 0: the image runs as UID 1001 / GID 0, and
-`root:root` with mode `0640` is readable inside every container while remaining
-unreadable to other host accounts. The installer writes them this way.
-
-The four files are mounted read-only at `/run/secrets/`, the application reads
-the `*_FILE` variables, and the plain variables are masked in the container
-environment. Remove the plain values from `.env` afterwards so the credentials
-are not retained there. The official PostgreSQL image uses
-`POSTGRES_PASSWORD_FILE`; Red Hat's image is not documented to support the file
-form, so keep `POSTGRES_PASSWORD` in `.env` if you use that image.
-
-**Native systemd.** A drop-in per deployment can expose ordinary files:
+A deployment that wants systemd to manage the file descriptors can add a
+drop-in instead:
 
 ```ini
 # /etc/systemd/system/patchtrack@.service.d/secrets.conf
@@ -211,8 +195,8 @@ the host key protects backups and stolen disks, not a live root compromise.
 
 Neither approach protects against root on the running host: a file-based
 secret is read by the service account, and the value is present in process
-memory while the service runs. The benefit is that it is no longer in `.env`,
-in `docker inspect`, or in a copy of the environment.
+memory while the service runs. The benefit is that it is no longer in `.env`
+or in a copy of the environment.
 
 `secrets.validate_reference` rejects any `secret_ref` that is not empty and does
 not start with `env:` or `file:`, so a credential pasted into the integration
@@ -284,32 +268,47 @@ request body is stored.
 ## 8. Database privileges
 
 - The application connects as a dedicated role that owns its schemas. It is not
-  a superuser and does not have `CREATEDB`/`CREATEROLE`.
+  a superuser and does not have `CREATEROLE`.
+- The role has `CREATEDB`. The backup worker and the upgrader use it to create
+  a scratch database for an in-console restore or to roll back a failed
+  migration. Without it those operations cannot complete safely. The role owns
+  only its own database; administrative operations such as renaming the live
+  database are limited to objects it owns.
+- The PostgreSQL superuser is used only by the installer, the uninstaller and
+  the upgrader's local rollback path, through `runuser -u postgres`.
 
-## 9. Container hardening
+## 9. Service hardening
 
-From `docker-compose.yml`, applied to every service:
+From `patchtrack@.service` and `patchtrack-backup.service`, applied to every
+service:
 
 | Setting | Purpose |
 |---------|---------|
-| `USER 1001` | non-root |
-| `read_only: true` | immutable root filesystem |
-| `tmpfs: /tmp` (64 MiB, mode 1777) | writable scratch without persistence |
-| `security_opt: no-new-privileges` | no privilege escalation |
-| `cap_drop: ALL` | no capabilities |
-| json-file logging with rotation | bounded disk use |
+| `User=patchtrack` / `Group=patchtrack` | non-root, no login shell |
+| `ProtectSystem=strict` + `ReadWritePaths=/var/lib/patchtrack` | read-only filesystem except the data directory |
+| `PrivateTmp=true`, `PrivateDevices=true` | no shared temporary directory or device access |
+| `NoNewPrivileges=true` | no privilege escalation |
+| `CapabilityBoundingSet=` / `AmbientCapabilities=` | no capabilities |
+| `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` | only the sockets the services need |
+| `RestrictSUIDSGID=true`, `LockPersonality=true` | no set-id or personality changes |
+| journald logging | bounded, centrally queried |
 
-Only the gateway publishes a port, and by default only on `127.0.0.1`.
+Only the gateway binds a non-loopback address, and by default it binds
+`127.0.0.1`. The four backends bind loopback only and the backup worker has no
+listener.
 
 ## 10. SELinux
 
-The deployment is designed to run with SELinux **enforcing**. Volume mounts are
-labelled `:Z` so the container runtime relabels them for the container's
-context. Nothing in this repository requires `setenforce 0`, and the
-installation documentation does not instruct anyone to disable SELinux.
+The deployment is designed to run with SELinux **enforcing**. The installer
+creates the data directories under `/var/lib/patchtrack` with ordinary
+`var_lib_t` labels inherited from `/var/lib`, and the services run as
+`unconfined_service_t` under systemd. Nothing in this repository requires
+`setenforce 0`, and the installation documentation does not instruct anyone to
+disable SELinux.
 
-If a volume write fails with `EACCES` under enforcing, the fix is a label or a
-`container_file_t` context — see
+If a write fails with `EACCES` under enforcing, inspect the denial with
+`ausearch -m avc -ts recent` and fix the file context or the directory
+ownership. Do not disable SELinux. See
 [troubleshooting.md](troubleshooting.md#selinux-denials).
 
 ## 11. Known security limitations
@@ -328,6 +327,13 @@ If a volume write fails with `EACCES` under enforcing, the fix is a label or a
   a reverse proxy, configure the trusted forwarded-address list so all clients
   do not appear as one address; keep proxy-level rate limiting as
   defence-in-depth for internet-facing deployments.
+- **All five services and the backup worker share the `patchtrack` account.**
+  The native deployment replaces the former container filesystem boundary with
+  systemd hardening (`ProtectSystem=strict`, a read-only release tree and a
+  single writable data directory). A compromise of one service can therefore
+  read the bootstrap secrets and the TLS key that all of them share. If that
+  boundary matters, run the services under separate accounts with separate
+  secret and TLS directories, or keep the gateway on a dedicated host.
 - **The gateway's CSRF token is not tied to the session.** It is a
   double-submit cookie, which is adequate for the same-origin deployment
   described here but would need to be bound to the session for a

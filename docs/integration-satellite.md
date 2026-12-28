@@ -12,10 +12,10 @@ PatchTrack does not re-derive patch state from package versions.
 - **Read-only.** PatchTrack never applies errata, never schedules a task and
   never changes a host's content view.
 - **No SSH.** Nothing connects to a managed host.
-- One TCP/443 path from the inventory container to the Satellite server.
+- One TCP/443 path from the inventory service (the patchtrack host) to the Satellite server.
 
 ```
-inventory container ──HTTPS GET /api/v2──▶ Satellite :443
+inventory service ──HTTPS GET /api/v2──▶ Satellite :443
 ```
 
 ## Endpoint and authentication
@@ -156,7 +156,7 @@ Guidance:
 ## Verification checklist
 
 1. `curl -u user:pass https://satellite.example.com/api/v2/hosts?per_page=1`
-   succeeds from **inside the inventory container** (network and CA proven).
+   succeeds from **the inventory service account on the PatchTrack host** (network and CA proven).
 2. Manual `POST /api/inventory/sync {"integration":"satellite"}` returns
    `status: success` or `partial`.
 3. `GET /api/inventory/sync-runs?integration=satellite` shows

@@ -1,161 +1,188 @@
-# Offline (air-gapped) deployment
+# Offline deployment
 
-The target host has no internet access. Everything must be transferred on
-removable media and verified before use.
+PatchTrack has two offline installation targets:
 
-## 1. What the bundle contains
+| Target | Can reach | RPM source | Python wheels |
+|---|---|---|---|
+| **Satellite-only** | Red Hat Satellite (and nothing else) | Satellite repositories via `dnf` | A local wheelhouse; Satellite does **not** carry the application's Python dependencies |
+| **Air-gapped** | Nothing | A local RPM directory from the bundle | The same local wheelhouse |
 
-| Item | Why |
-|------|-----|
-| `patchtrack-3.0.7.tar.gz` | Application source |
-| `patchtrack-app-3.0.7.tar` | The built service image (`docker save`) |
-| `ubi9-python-312.tar` | Base image, if not already present on the target |
-| `postgres-17.tar` | PostgreSQL image |
-| `patchtrack-wheels/` | Python wheels for native installation |
-| `SHA256SUMS` | Digest of every file above |
+There is no container runtime, image, registry or PyPI dependency at
+installation time. The application itself still needs no inbound network access
+after installation; outbound access to AssetExplorer, Satellite, SCCM, Solaris
+or an SMTP relay is optional and configured separately.
 
-Do not transfer an image by copying a container's filesystem; use
-`docker save` so the image's metadata and layer digests survive.
+## Why a wheelhouse is required
 
-## 2. Build the bundle on a connected host
+Satellite supplies RPMs from RHEL content. The application's Python
+dependencies — FastAPI, Uvicorn, SQLAlchemy, psycopg, ReportLab, Paramiko,
+cryptography, Argon2 and their transitive dependencies — are installed from
+wheels, not from Satellite. Build the wheelhouse once on a host that can reach
+PyPI (or an internal PyPI mirror), for the target architecture and CPython
+3.12. Copy it to every Satellite-only or air-gapped host.
 
-Use a host with the **same architecture** (x86_64). Prefer the same OS family
-so the base images match what the target can run.
+If no host in the organisation can reach PyPI, use an internal PyPI mirror or
+produce the wheelhouse on an internet-connected build machine and transfer it
+through the approved media. The bundle builder records exact hashes, so the
+target verifies every wheel before installing it. For an internal mirror,
+export `PIP_INDEX_URL` and, if its certificate is private,
+`PIP_TRUSTED_HOST` before running the builder.
+
+## Build the bundle once
+
+On a connected build host (RHEL/Rocky 9 or compatible, same architecture as
+the targets):
 
 ```bash
-set -euo pipefail
-OUT=/srv/bundles/patchtrack-3.0.7
-mkdir -p "$OUT/patchtrack-wheels"
-cd /opt/PatchTrack
+sudo dnf install -y dnf-plugins-core python3.12 python3.12-pip
+scripts/build-offline-bundle.sh 3.0.7 /srv/patchtrack-offline-3.0.7
+```
 
-# Application image
-docker build -f deploy/container/Dockerfile -t patchtrack:3.0.7 .
-docker save patchtrack:3.0.7 -o "$OUT/patchtrack-app-3.0.7.tar"
+The builder requires a **clean git tree** and runs
+`scripts/build-release.sh`, so the archive is the committed release, not a
+working copy with stray files. (For a local dry run, `ALLOW_DIRTY=1` exists,
+but it still archives `HEAD`.)
 
-# Dependency images
-docker pull registry.access.redhat.com/ubi9/python-312:1-1762230134
-docker save registry.access.redhat.com/ubi9/python-312:1-1762230134 -o "$OUT/ubi9-python-312.tar"
+The output is:
 
-docker pull docker.io/library/postgres:17
-docker save docker.io/library/postgres:17 -o "$OUT/postgres-17.tar"
+```
+/srv/patchtrack-offline-3.0.7/
+├── patchtrack-3.0.7.tar.gz
+├── patchtrack-3.0.7.tar.gz.sha256
+├── wheels/              every pinned wheel, downloaded with --require-hashes
+├── rpms/                python3.12, python3.12-pip, postgresql-server,
+│                        postgresql, postgresql-contrib, tzdata,
+│                        ca-certificates and their dependencies
+├── SHA256SUMS
+└── INSTALL.txt
+```
 
-# Source + wheels for a native fallback
-# Builds a verified archive that contains no .env, keys or runtime state.
-scripts/build-release.sh 3.0.7
-cp dist/patchtrack-3.0.7.tar.gz dist/patchtrack-3.0.7.tar.gz.sha256 "$OUT/"
-pip download -r deploy/container/requirements.txt \
-  --dest "$OUT/patchtrack-wheels" \
-  --only-binary=:all: --python-version 3.12 --platform manylinux_2_17_x86_64
+Verify before transferring:
 
-cd "$OUT"
-sha256sum ./*.tar ./*.tar.gz ./patchtrack-wheels/* > SHA256SUMS
+```bash
+cd /srv/patchtrack-offline-3.0.7
 sha256sum -c SHA256SUMS
 ```
 
-`--only-binary=:all:` matters: a wheel that has to be compiled needs a
-compiler and the PostgreSQL headers on the target, which an air-gapped host
-usually lacks.
+The bundle is architecture-specific (`x86_64` or `aarch64`) and built for
+CPython 3.12. Build one bundle **on a host of the target architecture**, with
+that architecture's Satellite content; both the wheels and the downloaded RPMs
+are architecture-specific, so downloading wheels for another platform would
+produce an unusable mixed bundle.
 
-## 3. Transfer and verify on the target
+**Place the bundle on persistent storage on the target** (for example
+`/srv/patchtrack-offline-3.0.7`), not only on removable media. `install.sh`
+records the wheelhouse path in `install.json`, and `upgrade.sh` reuses it to
+rebuild the virtualenv; removing the media would make a later offline upgrade
+fail its preflight.
 
-Carry the bundle on approved media, then:
+## A. Satellite-only host
+
+The host is registered to Satellite and `dnf` can install RHEL packages. Copy
+the bundle to the host, then:
 
 ```bash
-cd /srv/bundles/patchtrack-3.0.7
+tar -xzf patchtrack-3.0.7.tar.gz
+cd patchtrack-3.0.7
+
+sudo ./install.sh --check \
+  --offline --wheelhouse /srv/patchtrack-offline-3.0.7/wheels
+
+sudo ./install.sh \
+  --offline --wheelhouse /srv/patchtrack-offline-3.0.7/wheels
+```
+
+`--offline` skips the PyPI and general internet probes. RPM installation still
+uses Satellite through `dnf`, so the host must have the AppStream/BaseOS
+repositories (or the Satellite content view) enabled. Preflight checks that
+`dnf` can list `python3.12`, `postgresql-server`, `postgresql`,
+`postgresql-contrib`, `tzdata` and `ca-certificates`; if it cannot, the install
+warns before changing anything.
+
+No `--rpm-dir` is needed on this host.
+
+## B. Fully air-gapped host
+
+Copy the entire bundle through approved media, verify it, then place it on the
+target's persistent storage (the paths below use `/srv`):
+
+```bash
 sha256sum -c SHA256SUMS
+sudo mkdir -p /srv/patchtrack-offline-3.0.7
+sudo cp -a . /srv/patchtrack-offline-3.0.7/
+cd /srv/patchtrack-offline-3.0.7
+tar -xzf patchtrack-3.0.7.tar.gz
+cd patchtrack-3.0.7
+
+sudo ./install.sh --check \
+  --offline \
+  --wheelhouse /srv/patchtrack-offline-3.0.7/wheels \
+  --rpm-dir /srv/patchtrack-offline-3.0.7/rpms
+
+sudo ./install.sh \
+  --offline \
+  --wheelhouse /srv/patchtrack-offline-3.0.7/wheels \
+  --rpm-dir /srv/patchtrack-offline-3.0.7/rpms
 ```
 
-Every line must read `OK`. Do not proceed on a mismatch; re-transfer.
+`--rpm-dir` installs the bundle's RPMs with **every dnf repository disabled**.
+It does not contact Satellite, the Red Hat CDN or any mirror. If a dependency
+is missing from `rpms/`, `dnf` fails and the installer rolls back; rebuild the
+bundle on a host with the same architecture and RHEL 9 content.
 
-> Treat the bundle as untrusted input until the digests verify. Extract it into
-> its own new empty directory and do not run anything from inside it before
-> that check.
+The target must already be a RHEL/Rocky 9 installation. The bundle supplies the
+PatchTrack packages and their dependencies, not a complete operating system.
+The bundle contains signed Red Hat packages; the host's Red Hat release key is
+normally present from the base installation.
 
-## 4. Load the images
+## Non-interactive use
 
 ```bash
-docker load -i patchtrack-app-3.0.7.tar
-docker load -i ubi9-python-312.tar
-docker load -i postgres-17.tar
-docker images | grep -E 'patchtrack|postgres'
+sudo PATCHTRACK_INSTALL_OFFLINE=1 \
+  PATCHTRACK_INSTALL_WHEELHOUSE=/srv/patchtrack-offline-3.0.7/wheels \
+  PATCHTRACK_INSTALL_RPM_DIR=/srv/patchtrack-offline-3.0.7/rpms \
+  PATCHTRACK_INSTALL_ADMIN_PASSWORD='a long password' \
+  ./install.sh --yes
 ```
 
-## 5. Configure compose to use the local images
+Omit `PATCHTRACK_INSTALL_RPM_DIR` on the Satellite-only host.
 
-Compose will not pull if the image is present, but it may still try to resolve
-the base image names. Two safeguards in `.env`:
+## What is not needed
 
-```bash
-PATCHTRACK_VERSION=3.0.7
-POSTGRES_IMAGE=docker.io/library/postgres:17
-```
+- a container runtime, image archive or registry;
+- PyPI at installation time (the wheelhouse is local);
+- a second host for PostgreSQL;
+- access to `download.docker.com` or any container registry;
+- cron, systemd timers or a separate job runner.
 
-and, if the host cannot reach any registry, run compose with pulls disabled:
+## Upgrade
 
-```bash
-docker compose up -d --no-build --pull never
-```
+The upgrader rebuilds the virtualenv from the new release's lock file. It reads
+`installation_mode` and `offline_wheelhouse` from `install.json`, so an offline
+installation keeps using the wheelhouse. Put the new release's wheels in that
+directory before upgrading; a missing wheel fails the upgrade and rolls back.
+RPMs are not changed by an upgrade, so no `--rpm-dir` is needed unless the new
+release's documented prerequisites change.
 
-If you have pushed the images into a local registry on the target, tag them to
-the registry name and use those names instead. That is the cleaner long-term
-arrangement when more than one host is involved.
+## Validation performed for this release
 
-## 6. Operating system packages
+- All wheels in `requirements.lock.txt` were downloaded with
+  `--require-hashes --only-binary=:all:` and installed into a fresh CPython
+  3.12 virtualenv with `--no-index --find-links`, with no PyPI access.
+- The RPM download produced 175 packages, including `python3.12`,
+  `python3.12-pip`, `postgresql-server`, `postgresql`, `postgresql-contrib`,
+  `tzdata` and `ca-certificates`.
+- Migrations `000`–`025` and all five services ran against PostgreSQL 13.23
+  using the exact pinned wheel set.
+- `scripts/build-offline-bundle.sh` produced a verified bundle (release,
+  46 wheels, 175 RPMs, `SHA256SUMS`, `INSTALL.txt`).
 
-The host needs no internet for the container deployment. If you install
-Docker/Podman from a local repository, point `dnf` at it:
+## Verification checklist
 
-```bash
-sudo dnf --disablerepo='*' --enablerepo='local-rhel9-baseos' install -y \
-  docker-ce docker-compose-plugin
-```
-
-For the **native** (non-container) deployment you also need the runtime
-libraries the wheels expect — at minimum `python3.12`, `libpq`, `openssl-libs`
-and the HarfBuzz/Freetype libraries ReportLab uses:
-
-```bash
-sudo dnf --disablerepo='*' --enablerepo='local-rhel9-appstream' install -y \
-  python3.12 python3.12-pip postgresql13-libs openssl-libs \
-  freetype harfbuzz
-```
-
-## 7. Install from the bundle
-
-Extract the source archive into a new empty directory and run the guided
-installer with the **bundle directory**, not the extracted source directory:
-
-```bash
-sudo ./install.sh --airgap --bundle-dir /srv/bundles/patchtrack-3.0.7
-sudo ./install.sh --airgap --bundle-dir /srv/bundles/patchtrack-3.0.7 --check
-```
-
-The installer verifies `SHA256SUMS` itself, so the manual checks in steps 3 and
-4 are not required. It checks that the application and PostgreSQL archives are
-present, loads the images that are not already on the host, skips the image
-build when the application image is supplied, does not add a remote Docker CE
-repository, and starts Compose with pulls disabled. See
-[Air-gapped installation](install.md#air-gapped-installation) for the full
-list of changes.
-
-Interactive mode asks the same question; enter the bundle path when prompted.
-The bundle directory is recorded in `install.json` so the uninstaller and the
-operator know which bundle the installation came from.
-
-## 8. Updates on an air-gapped host
-
-1. Build the replacement bundle at the new version, on a connected host.
-2. Verify digests on the target.
-3. Load the image, then follow
-   [upgrade-rollback.md](upgrade-rollback.md).
-
-Keep the previous version's image on the target until the new one has been
-verified in production. Rollback is an image tag change plus a database
-restore, and both are faster with the old image still present.
-
-## 9. What does not need to be in the bundle
-
-- CA certificates: use the enterprise CA distribution, not the bundle.
-- Configuration values: these are generated on the target.
-- Data: never ship a database dump with a bundle; it will contain user rows and
-  audit history.
+- [ ] `sha256sum -c SHA256SUMS` succeeds on the transfer media.
+- [ ] The bundle architecture matches the target (`uname -m`).
+- [ ] `python3.12 --version` is 3.12 on the target after RPM installation.
+- [ ] `sudo ./install.sh --check ...` passes every required check.
+- [ ] `/readyz` reports `ready`, including `database` and `backup worker`.
+- [ ] Sign in works over HTTPS; generate one report and download it.
+- [ ] Create one data archive at **Administration → Data backups** and download it.

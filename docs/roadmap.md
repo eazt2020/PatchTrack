@@ -41,8 +41,7 @@ Exit criterion was: sign in on a fresh database and reach every route. Met.
 
 | Item | Verdict |
 |------|---------|
-| Container image (UBI9, non-root, read-only) | Done |
-| Compose topology with SELinux-appropriate mounts | Done; run end to end under Podman 5.8.2 with SELinux enforcing (Docker Engine itself not exercised) |
+| Native systemd topology with SELinux-appropriate directories | Done; units and installer are unit-tested. A full install on the target RHEL/Rocky 9 host is the remaining verification step |
 | `.env.example` with no working defaults | Done |
 | Test suite: 207 unit + 24 integration | Done |
 | Documentation set (this directory) | Done |
@@ -52,8 +51,7 @@ Exit criterion was: sign in on a fresh database and reach every route. Met.
 | # | Item | Owner | Blocking? |
 |---|------|-------|-----------|
 | 1 | Verify each connector against a live source system; adjust `extra.field_map` | Deployment engineer | Yes |
-| 2 | Build and run the Compose stack with **Docker Engine** on RHEL 9.8 / Rocky 9.8 with SELinux enforcing (the same stack runs under Podman on this host) | Deployment engineer | Yes |
-| 3 | Run the two native systemd units on the target host (written and syntax-verified, never started here); scheduled work is in-app and needs no unit | Deployment engineer | Only for native install |
+| 2 | Run `install.sh`, `upgrade.sh` and `uninstall.sh` end to end on RHEL 9.8 / Rocky 9.8 with SELinux enforcing, including the systemd target and backup worker | Deployment engineer | Yes |
 | 4 | Configure SMTP and test a delivery plus a forced failure | Operations | No |
 | 5 | Confirm the in-app scheduled jobs advance `shared.scheduled_jobs` and appear in the audit trail | Operations | Yes |
 | 6 | Take a backup, restore it to a scratch host, and verify the digests | Operations | Yes |
@@ -71,9 +69,8 @@ Ordered by value, not committed:
 2. **MFA** for administrator accounts.
 3. **Per-business-group scoping** so a Viewer sees only their estate.
 4. ~~**Prometheus metrics endpoint** per service.~~ **Done:** every service
-   exposes `/metrics`, with alert rules and an optional `monitoring` compose
-   profile (see `deploy/monitoring/README.md`). Business gauges (last
-   collection age, stuck reports) remain query-based.
+   exposes `/metrics`, with alert rules in `deploy/monitoring/`. Business
+   gauges (last collection age, stuck reports) remain query-based.
 5. ~~**Scheduled collection inside the application.**~~ **Done:** each service
    runs its own scheduler loop, with due state in `shared.scheduled_jobs` and a
    PostgreSQL advisory lock per job. The systemd timer and its shell runner are
